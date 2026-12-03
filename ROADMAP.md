@@ -1,0 +1,179 @@
+# Development Roadmap
+
+This roadmap builds Model Cleaver from a trustworthy measurement baseline into a repeatable search tool. It starts with the current Linux Mint machine and its recorded two-GPU setup, then makes model and hardware profiles replaceable so the same process can be rerun on future models and systems with any supported number of GPUs.
+
+See [RELATED_WORK.md](RELATED_WORK.md) for existing runtime features, Pascal compatibility notes, and close community experiments that inform these phases.
+
+The first objective is not to claim a maximum based on advertised VRAM. It is to measure the practical fit boundary, then find the least damaging way to fit a slightly larger candidate.
+
+## Guiding rules
+
+- Treat every selected GPU as an independent memory budget; placement and results must retain each device identity.
+- Measure model file size separately from per-device runtime memory.
+- Keep fully GPU-resident weights, CPU-executed layers, host-resident weights, and offloaded KV cache as distinct result types.
+- Change one experimental dimension at a time where possible: model artifact, placement, context/KV settings, or runtime.
+- Produce every reduced artifact from a pinned original model. Keep the original and record hashes so variants can be compared fairly.
+- Prefer measured compatibility and results over theoretical fit estimates or claims from other hardware.
+
+## Phase 0 — Lock down the experiment questions
+
+**Purpose:** Decide what counts as a useful result before building automation.
+
+**Work:**
+
+- Choose an initial model candidate close to, but above, the measured capacity of the selected GPU group. Avoid a model that trivially fits one card and one that requires extreme compression.
+- Agree on the first workload: intended tasks, prompt lengths, generation lengths, and a small fixed quality-check set.
+- Choose practical context profiles for the first sweep. Start modestly and add longer contexts only when the candidate and runtime support them.
+- Set reporting categories: fully GPU-resident weights; GPU weights with CPU layer offload; and any KV or host-weight offload as separate variants.
+- Decide what “useful” means for speed and task quality. Keep thresholds explicit and revisable.
+
+**Deliverable:** A short experiment brief naming the model revision, runtime candidate, task checks, context profiles, and fit/quality/speed criteria.
+
+**Exit condition:** Someone else can tell which runs are comparable and why a configuration counts as useful.
+
+## Phase 1 — Hardware and software inventory
+
+**Purpose:** Keep the hardware and software profile current and repeatable as devices or runtimes change.
+
+**Work:** Build a read-only hardware/software inventory module for the Python GUI that records:
+
+- OS and kernel, CPU, system RAM, and relevant storage details
+- Every detected supported GPU: name, UUID, PCI bus ID, total/free VRAM, driver, and compute capability when available
+- Stable device order and interconnect/topology, including PCIe expansion links and peer-to-peer support if visible and queryable
+- Installed CUDA-related libraries/toolkits and inference runtimes, plus their versions
+- Idle memory use and any display or other process using each card
+
+The report should preserve raw command output where practical, attach a timestamp, and write a machine-readable hardware profile. Detect all supported devices exposed by the host, including cards connected through PCIe expansion hardware when visible to the operating system; record the resulting topology rather than assuming a particular link. The supplied `nvidia-smi` snapshot confirms the GTX 1070 Ti and GTX 1070 names and VRAM. The inventory still needs to verify architecture, compute capability, active toolkit/runtime versions, and topology.
+
+**Deliverable:** The GUI can display a readable inventory and save the same data as JSON, with no model downloads or system changes.
+
+**Exit condition:** The report reliably distinguishes each card and records enough software/topology detail to interpret later runs.
+
+## Phase 2 — Select and validate one inference path
+
+**Purpose:** Establish one reproducible backend before trying many tools.
+
+**Work:**
+
+- Compare candidate runtimes for model-format support, multi-GPU layer placement, optional CPU offload, and compatibility with the detected Pascal cards.
+- Pin one runtime version and build configuration for the first benchmark series.
+- Confirm the chosen runtime can see each GPU independently and the selected multi-GPU groups.
+- Record unsupported combinations as unsupported; do not infer support from another GPU generation.
+
+Do not optimize for peak speed yet. The first requirement is a stable path that can load a known compatible model and report what went to each device.
+
+**Deliverable:** A runtime profile with exact version/build details and a documented smoke-run procedure.
+
+**Exit condition:** A small, known-compatible model runs on each selected GPU individually and on supported selected multi-GPU configurations, and logs show the placement used.
+
+## Phase 3 — Measure per-device and multi-GPU capacity
+
+**Purpose:** Find the real starting budget for model candidates.
+
+**Work:**
+
+- Measure each selected GPU alone, then supported multi-GPU combinations and the full selected group. Record idle free memory and peak memory during inference.
+- Run representative context lengths because runtime buffers and KV-cache size change the remaining weight budget.
+- Include a small set of model artifacts that bracket the expected fit boundary. Record file size and loaded memory separately.
+- Test the full-weight-on-GPU path first. Add CPU layer offload as a separately labeled fallback.
+- Record failures, out-of-memory errors, CPU fallback, and partial offload rather than treating “the process started” as a fit.
+
+For each device, the usable budget is determined by observed inference runs at a stated context and runtime configuration, not by subtracting one universal overhead number from its advertised VRAM.
+
+**Deliverable:** A baseline capacity table for individual GPUs and tested GPU groups of any supported size, annotated with device identities, context, and placement.
+
+**Exit condition:** We can name the largest tested fully GPU-resident candidate for each configuration and explain the remaining headroom or failure mode.
+
+## Phase 4 — Build the benchmark record and quality checks
+
+**Purpose:** Make memory and speed claims comparable, and keep quality visible beside them.
+
+**Work:** Create a run record that captures:
+
+- Model revision, artifact hashes, original/transformed file sizes, and weight format
+- Conversion/quantization tool and version, settings, and command
+- Runtime/version/build, launch arguments, and environment settings
+- Hardware profile ID, device mapping, split settings, and CPU/KV offload status
+- Context, prompt/generation lengths, batch settings, and KV-cache type/location
+- Peak VRAM per GPU, system RAM peak, and method/sampling interval used to collect memory
+- Prompt-processing tokens/sec, generation tokens/sec, and time-to-first-token when available
+- Warmups, repeat count, fixed task prompts, quality scores, and relevant raw outputs/logs
+
+The quality set should be small enough for repeated sweeps, fixed across variants, and targeted to the intended use. A “90% retained quality” claim must name the score and task set; it must not imply 90% of general model capability.
+
+For each model-fit campaign, capture a reference run using the original weights in the ordinary usable configuration, including any CPU-layer or host-memory spill. After quantization and placement optimization, rerun the same prompts, context, and batch settings where supported. Report the speed change and task-quality change against that reference, and label runs separately if the runtime or workload had to change. The optimized run should explicitly state whether all model weights remained on the GPUs.
+
+**Deliverable:** Versioned JSON/JSONL run records plus a human-readable summary table. Preserve raw logs with each run.
+
+**Exit condition:** A result can be traced to its exact model, hardware, runtime, settings, measurements, and quality checks.
+
+## Phase 5 — Sweep compression near the fit boundary
+
+**Purpose:** Find the smallest quality sacrifice that makes a slightly-too-large model fit.
+
+**Work:**
+
+- Starting from the pinned original, create a ladder of runtime-supported quantization variants, beginning with milder reductions and moving lower only as needed.
+- Where the toolchain supports it, compare importance-aware or mixed-precision variants that spend more bits on sensitive tensors.
+- Never use one reduced artifact as the source for the next reduction; branch all candidates from the original checkpoint.
+- Measure artifact size, load/peak memory, speed, and fixed quality checks for every variant.
+- Reject variants that are incompatible with the chosen runtime/GPU path or fall below the agreed quality floor.
+
+Structured pruning and distillation are later branches. Pruning may change architecture and export requirements; distillation trains a separate student and needs its own data, compute, and evaluation record.
+
+**Deliverable:** A compression comparison that shows which variants fit each tested context and their quality/speed costs.
+
+**Exit condition:** We identify at least one candidate near the capacity boundary and the least aggressive tested reduction that fits, or document why none did.
+
+## Phase 6 — Search model placement
+
+**Purpose:** Allocate weights and runtime memory effectively across cards, including mismatched GPUs.
+
+**Work:**
+
+- Start with layer-based splits, using measured layer/tensor sizes and measured device budgets rather than assuming equal layer counts consume equal memory.
+- Sweep valid split points across one GPU and all supported selected GPU groups. Represent placement in stable device order and include context-specific KV-cache allocation in per-device fit checks.
+- Measure throughput for the valid splits; the most memory-balanced split may not be fastest if card speeds or links differ.
+- Test tensor splitting only when the architecture/runtime supports it, and measure its communication and memory behavior separately.
+- If CPU offload is enabled, record which layers execute on the CPU, host RAM use, and the resulting speed. Keep it distinct from fully GPU-resident results.
+
+The eventual search should use estimates to prune impossible placements, then benchmark the plausible candidates. Record every tested split and why the selected one wins under the chosen objective.
+
+**Deliverable:** A placement report showing per-card weights/peak memory, context, speed, quality, and offload type for every valid strategy.
+
+**Exit condition:** The best measured placement meets the per-card memory limits and the stated quality/speed requirements, or the report identifies the limiting resource.
+
+## Phase 7 — Build the Python GUI and repeatable workflow
+
+**Purpose:** Make the process easy to inspect and rerun when either the model or hardware changes.
+
+**Work:** Build a Python GUI with a clear staged workflow:
+
+- **Hardware snapshot:** show every detected GPU, per-device memory, driver/runtime details, system RAM, CPU, storage, and visible interconnect/topology; let the user choose which detected GPUs to include in a plan.
+- **Software snapshot:** find relevant tools and environments; show versions, paths, and readiness for the selected operation.
+- **Model discovery:** present currently popular model candidates with source, revision, license, published artifact size, and a visible popularity source/check date. Keep the catalog refreshable rather than baking transient rankings into the application.
+- **Fit plan:** for a chosen candidate and selected GPU set of any supported size, propose supported quantization formats, context/KV settings, and per-device placements. Allow candidates whose published artifacts are larger than the target deployment budget, then identify reduction and placement experiments worth testing.
+- **Baseline benchmark:** capture the model in its ordinary usable configuration, including CPU spill, with fixed prompts, context, and task-quality checks.
+- **Optimization loop:** generate or select a reduced model variant, test a placement and context/KV configuration, rerun the same benchmark, and compare speed, quality, per-GPU memory, and CPU weight share against the baseline. Keep weight changes and runtime-only changes distinguishable so the user can see what helped. Repeat with the best candidate until it fits fully on the GPUs or the results show the best tested tradeoff.
+- **Results view:** save per-GPU memory, system RAM, prompt-processing and generation speed, full-GPU versus CPU-spill status, and fixed task-quality checks. Mark estimates, verified compatibility, and measured results as distinct states.
+
+Keep inventory, catalog, planning, and runtime integration as separate Python modules. Model-conversion and inference-specific behavior belongs behind adapters so another runtime or model family can be added without changing the experiment record. Large model weights and generated artifacts stay outside Git.
+
+**Deliverable:** A local Python GUI that inventories the environment, discovers model candidates, prepares auditable reduction and placement experiments, and records repeatable baseline-versus-optimized benchmarks using stable model and hardware profile formats.
+
+**Exit condition:** A user can repeat the workflow with a new model revision, a different GPU count, or a changed device mix; see what is known versus estimated; and compare measured results without rewriting the reporting format.
+
+## Phase 8 — Advanced reduction and offload experiments
+
+Only after the baseline is repeatable, investigate structured pruning, distillation, fine-tuning/merging, KV-cache quantization/offload, host-resident weights, or specialized inference engines. Each method gets a separate experiment branch and is compared against the same task checks and relevant baseline. Report when a method changes the model, runs part of it on the CPU, or moves inference state outside GPU memory.
+
+## First concrete run sequence
+
+1. Verify the current machine and software; save a hardware profile.
+2. Start with the current Inkling-2-Mini GGUF load; pin the exact repository revision, artifact, quantization, and runtime/build.
+3. Capture the ordinary Unsloth hybrid configuration as the reference, including its GPU/CPU weight placement, context, KV type, speed, and fixed task-quality checks.
+4. Create each quantized alternative from the same original model.
+5. Change placement, context, or KV-cache settings in separate runs; rerun the identical benchmark workload and record memory, prompt speed, generation speed, and quality.
+6. Compare every candidate with the hybrid reference and rank the useful full-GPU configurations by quality and speed. Keep partial CPU/GPU results clearly labeled and repeat the process for the next model or hardware profile.
+
+No benchmark has been run as part of writing this roadmap. All support and performance claims remain open until measured on the target host.
