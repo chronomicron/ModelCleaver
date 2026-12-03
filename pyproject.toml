@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-cleaver"
+version = "0.1.0"
+description = "A reproducible GUI for fitting language models to local GPU hardware"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.6"]
+
+[project.scripts]
+model-cleaver = "model_cleaver.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

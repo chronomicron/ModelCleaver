@@ -149,6 +149,11 @@ The eventual search should use estimates to prune impossible placements, then be
 
 **Work:** Build a Python GUI with a clear staged workflow:
 
+- Keep hardware discovery, environment/tool checks, model catalog, fit planning, and benchmark records in separate service modules; keep each visible workflow section in its own UI page so sections can be added or replaced independently.
+- Include an in-app diagnostics page and a standard-library command-line doctor mode. Check the active Python version, GUI package, app modules, and relevant tool paths/versions. Show actionable setup guidance for missing components, but do not install anything automatically. The doctor command must remain usable when the GUI package is absent.
+- Show host identity, CPU core/thread counts, reported frequency when available, system RAM, and per-GPU inventory in a collapsible read-only side panel. Separate software/tool status, version, and location fields.
+- Find local model artifacts in common cache/model folders and let the user add or remove search roots. Persist search roots and user preferences in a portable JSON profile, with automatic restoration at startup and explicit profile import/export.
+
 - **Hardware snapshot:** show every detected GPU, per-device memory, driver/runtime details, system RAM, CPU, storage, and visible interconnect/topology; let the user choose which detected GPUs to include in a plan.
 - **Software snapshot:** find relevant tools and environments; show versions, paths, and readiness for the selected operation.
 - **Model discovery:** present currently popular model candidates with source, revision, license, published artifact size, and a visible popularity source/check date. Keep the catalog refreshable rather than baking transient rankings into the application.

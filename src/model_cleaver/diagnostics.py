@@ -1,0 +1,136 @@
+"""Dependency and tool checks that use only Python's standard library."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from importlib import metadata, util
+from shutil import which
+import platform
+import subprocess
+import sys
+
+from model_cleaver import __version__
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: str
+    version: str = ""
+    location: str = ""
+    guidance: str = ""
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in {"ready", "optional"}
+
+
+def _package_check(distribution: str, import_name: str, *, required: bool) -> Check:
+    try:
+        package_version = metadata.version(distribution)
+        location = util.find_spec(import_name)
+        path = location.origin if location and location.origin else "location unavailable"
+        return Check(
+            name=distribution,
+            status="ready",
+            version=package_version,
+            location=path,
+        )
+    except metadata.PackageNotFoundError:
+        return Check(
+            name=distribution,
+            status="missing" if required else "optional",
+            guidance=f"Install with: python -m pip install {distribution}",
+            detail="not installed in the active Python environment",
+        )
+    except (ImportError, ValueError) as exc:
+        return Check(
+            name=distribution,
+            status="problem",
+            detail=str(exc),
+            guidance="Reinstall the package in this environment.",
+        )
+
+
+def _command_check(command: str, version_args: tuple[str, ...] = ("--version",)) -> Check:
+    path = which(command)
+    if not path:
+        guidance = {
+            "nvidia-smi": "Install or repair the NVIDIA driver package for this operating system.",
+            "nvcc": "Install a CUDA toolkit only if the selected workflow requires compilation.",
+            "llama-server": "Install a compatible llama.cpp build only for llama.cpp workflows.",
+        }.get(command, f"Install {command} only if the selected workflow requires it.")
+        return Check(name=command, status="optional", detail="not found on PATH", guidance=guidance)
+    try:
+        result = subprocess.run(
+            [path, *version_args], capture_output=True, text=True, timeout=4, check=False
+        )
+        output = (result.stdout or result.stderr).strip().splitlines()
+        version = output[0] if output else f"exit code {result.returncode}"
+        return Check(name=command, status="ready", version=version, location=path)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return Check(
+            name=command,
+            status="problem",
+            location=path,
+            detail=f"could not query it: {exc}",
+        )
+
+
+def run_diagnostics() -> list[Check]:
+    """Inspect the app's Python environment and selected local tool entry points."""
+    python_ok = sys.version_info >= (3, 10)
+    checks = [
+        Check(
+            name="Model Cleaver",
+            status="ready",
+            version=__version__,
+            location=f"Python {platform.python_version()} at {sys.executable}",
+        ),
+        Check(
+            name="Python version",
+            status="ready" if python_ok else "problem",
+            version=platform.python_version(),
+            detail="requires Python 3.10 or newer",
+            guidance="Use Python 3.10 or newer for this project.",
+        ),
+        _package_check("PySide6", "PySide6", required=True),
+        _command_check("nvidia-smi"),
+        _command_check("nvcc"),
+        _command_check("llama-server"),
+    ]
+    for module in (
+        "model_cleaver.hardware",
+        "model_cleaver.model_discovery",
+        "model_cleaver.profile",
+        "model_cleaver.ui.main_window",
+    ):
+        try:
+            present = util.find_spec(module) is not None
+        except (ImportError, ModuleNotFoundError, ValueError):
+            present = False
+        checks.append(
+            Check(
+                name=f"App module: {module.rsplit('.', 1)[-1]}",
+                status="ready" if present else "problem",
+                detail="module is discoverable" if present else "module is missing or cannot be discovered",
+                guidance="Reinstall Model Cleaver from its checkout with: python -m pip install -e '.[gui]'",
+            )
+        )
+    return checks
+
+
+def format_report(checks: list[Check]) -> str:
+    lines = ["Model Cleaver environment check"]
+    for item in checks:
+        lines.append(f"[{item.status.upper()}] {item.name}")
+        if item.version:
+            lines.append(f"  Version: {item.version}")
+        if item.location:
+            lines.append(f"  Location: {item.location}")
+        if item.detail:
+            lines.append(f"  Details: {item.detail}")
+        if item.guidance:
+            lines.append(f"  Next step: {item.guidance}")
+    return "\n".join(lines)

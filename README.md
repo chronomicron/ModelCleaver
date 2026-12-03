@@ -97,6 +97,27 @@ The useful limit is not merely the largest model that starts. It is the largest 
 - Report failures and unsupported combinations; do not infer support from advertised VRAM or a successful run on a different GPU generation.
 - Treat every model and hardware pairing as a separate experiment that can be repeated later.
 
+## GUI scaffold
+
+The first Python GUI scaffold separates hardware discovery, dependency checks, local model discovery, settings persistence, and UI pages so workflow sections can be added or replaced independently. The current screens are Hardware, Software and Tools, Models, Fit Plan, Benchmarks, and Diagnostics. Hardware and software inventory are read-only; the later workflow screens are labeled placeholders until their measurement methods are implemented.
+
+The Hardware page highlights the host, CPU, RAM, and selected GPU devices, with a collapsible details card. The Software and Tools page has separate status, version, and location columns. The Models page scans common local folders, including the Hugging Face cache and Unsloth’s local storage, and allows additional folders to be entered or browsed. It filters common package/cache files, shows an inferred model name beside each weight artifact, and uses smaller units for small files. It only lists local artifacts; it does not download or alter model files. Each completed scan immediately writes the artifact names, formats, sizes, and paths to the JSON profile, along with the search folders. GPU choices, visible hardware details, active tab, and window geometry are also saved when a scan completes and when the application closes. Profiles can be loaded or exported from the Profile menu.
+
+The diagnostic path uses only Python's standard library and remains available even when the Qt GUI dependency is missing. It reports package/tool versions and paths when found, and gives setup guidance for missing items. It never installs packages automatically. From the repository root:
+
+```bash
+python -m pip install -e '.[gui]'
+model-cleaver
+```
+
+Run the environment report from a terminal with:
+
+```bash
+model-cleaver --doctor
+```
+
+The application is still an early scaffold. Its inventory has not yet been validated on other operating systems, GPU vendors, or unusual driver/toolkit combinations. No benchmark results are claimed.
+
 ## Project status
 
-This repository is at the planning stage. A user-supplied Unsloth log documents a preliminary hybrid Inkling-2-Mini load, but no fixed-workload speed/quality benchmark or optimized full-GPU result has been established. The first implementation should begin with read-only hardware discovery and a small, auditable benchmark path before adding automated model transformation or training workflows.
+A user-supplied Unsloth log documents a preliminary hybrid Inkling-2-Mini load, but no fixed-workload speed/quality benchmark or optimized full-GPU result has been established. The GUI currently provides the read-only hardware/software foundation and self-diagnostics; model discovery, fit planning, and benchmark capture remain future implementation work.
