@@ -21,6 +21,19 @@ Keep external experiments as leads with the hardware, exact model/format, runtim
 | 2026-12-04 | [Doğukan Ürker: MiniCPM5-15B-A2.5B on RTX 3060](https://x.com/DogukanUrker/status/2128790762590531681) ([profile mirror](https://teapawt.org/DogukanUrker)) | One RTX 3060 12 GB, 16 GB system RAM; llama.cpp `b12950`; official `Q4_K_M` GGUF; Q4_0 K/V cache; 15B total / 2.5B active MoE. At 262K context, all layers on GPU (`-ngl 99`, no CPU-MoE offload, `-ub 1024`). At 524K context, `--n-cpu-moe 7`, `-ub 256`. | Reports ~128 tok/s decode and ~1900 tok/s prompt evaluation at 262K fully on GPU; ~84 tok/s and ~850 tok/s at 524K with 7 of 27 expert layers on CPU. The author says benchmarks are forthcoming. | Strong comparison for context/KV budgeting and selective MoE expert offload. Re-run with a pinned llama.cpp build and fixed prompts; capture per-device peak VRAM, system RAM, prompt/decode timings, quality, and exact model hash. The single newer 12 GB card and new model architecture differ from our Pascal pair. |
 | 2026-12-04 | [Doğukan Ürker: Ternary Bonsai 2 27B on RTX 3060](https://teapawt.org/DogukanUrker) | One RTX 3060 12 GB; `Ternary-Bonsai-2-27B` at 1.72 bits/weight; custom PrismML `llama.cpp` fork and non-upstream ternary kernels; Q4 KV cache. | Reports 7.21 GB `PQ2_0` running at 220K context (~35 tok/s decode) and 5.95 GB `PTQ1_0` at 262K (~26 tok/s). The model maker separately claims 98.2% aggregate benchmark performance; that quality figure needs independent evaluation. | Investigate ternary/very-low-bit model formats as a model-specific path. Confirm Pascal kernel support, format compatibility, and quality on a fixed local task set before considering deployment. |
 
+## Benchmark tools to evaluate
+
+These are candidate tools for Model Cleaver's benchmark workflow; the project has not yet adopted or run all of them.
+
+| Tool | Use | Notes |
+|---|---|---|
+| [EleutherAI lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) | Standardized task-quality checks across knowledge, reasoning, commonsense, and other task groups | Pin the harness revision, task/dataset revisions, prompt format, few-shot count, tokenizer/chat template, and generation settings. The repo documents GGUF/llama.cpp serving integration; validate scoring and chat template behavior for the chosen backend before comparisons. Use small subsets for screening and broader suites for finalists. |
+| [llama.cpp llama-bench](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) | Repeatable prompt-processing (`pp`) and generation (`tg`) token throughput | Good first local speed measure. Fix token counts and runtime settings; it does not capture all server request metrics such as time-to-first-token. |
+| [NVIDIA AIPerf](https://github.com/ai-dynamo/aiperf) | OpenAI-compatible server performance, including time-to-first-token, inter-token latency, request latency, and throughput | Optional later dependency for server-style testing. NVIDIA's GenAI-Perf docs now direct users toward AIPerf for ongoing development. |
+| [MLCommons MLPerf Client](https://mlcommons.org/benchmarks/client/) | Standardized client-device LLM performance scenarios | Recognized external comparison suite, but its workloads may be too resource-intensive or incompatible for the first Pascal campaign. Consider after a simple local harness is stable. |
+
+For Model Cleaver, task-quality scores, prompt/decode speed, file size, per-device memory, and CPU spill should stay distinct. There is no single benchmark score that means a model retains a universal percentage of its capability. Use a small fixed local suite for fast iterations and standardized tasks for broader comparisons.
+
 ## Multi-GPU placement features
 
 The [llama.cpp multi-GPU guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) documents:

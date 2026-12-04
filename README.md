@@ -28,7 +28,9 @@ The first application will be a Python GUI with a repeatable flow:
 4. **Fit plan:** for a selected candidate and any chosen set of GPUs, propose supported quantization formats, per-device placement, context lengths, and KV-cache settings. Larger published models can be candidates for measured reduction experiments.
 5. **Benchmark:** first measure the model in its ordinary usable configuration, including any CPU spill. Then measure reduced and re-placed candidates on the same workload, recording whether weights stay entirely on the GPUs. Compare speed and quality alongside memory, and clearly distinguish estimates from measured results.
 
-The GUI's core purpose is this repeatable optimization loop: capture the current hybrid baseline, test quantization and placement changes, rerun the same benchmark tasks, compare the results, and iterate toward a useful full-GPU configuration. Vary weight changes and runtime settings as separate experiments so their effects can be compared. Distillation and other model transformations are later experiments with their own quality and compatibility results. The workflow should be reusable when the model or GPU setup changes.
+The GUI's core purpose is this repeatable optimization loop: capture the current hybrid baseline, test quantization and placement changes, rerun the same benchmark tasks, compare the results, and iterate across both hybrid and full-GPU configurations. Vary weight changes and runtime settings as separate experiments so their effects can be compared. Plot quality against speed and expose size, CPU spill, and per-GPU memory as separate dimensions; do not reduce model capability to one generic percentage. The runner should support resumable unattended campaigns with preflight, progress/heartbeat, pause/stop, saved logs, and a recommendation based on the user's quality and speed preferences. Its planner should use a deterministic, documented state machine and measured rules, not an AI/LLM advisor, so the same inputs and results lead to explainable recommendations. Distillation and other model transformations are later experiments with their own quality and compatibility results. The workflow should be reusable when the model or GPU setup changes.
+
+For repeatable comparisons, use a pinned short task suite for candidate screening and a standardized suite for finalists. `lm-evaluation-harness` is the initial quality-evaluation candidate; `llama-bench` is the initial local prompt-processing/generation speed tool. An API-level tool such as AIPerf can later add time-to-first-token and inter-token latency. See [RELATED_WORK.md](RELATED_WORK.md) for references and limits.
 
 ## Initial test hardware
 
@@ -47,7 +49,7 @@ Each experiment pairs a pinned **model profile** with a measured **hardware prof
 
 1. **Inspect hardware.** Record every GPU independently, usable memory, driver and runtime details, and the detected links/topology between devices.
 2. **Pin a model candidate.** Record its source, exact revision, architecture, tokenizer or chat template, and original artifact hashes. Prefer candidates near or slightly above measured capacity over models that already fit easily or require extreme reduction.
-3. **Create reduced variants from the original.** Begin with supported quantization levels and, where practical, mixed-precision variants. Do not repeatedly requantize an already reduced artifact.
+3. **Create reduced variants from the original.** Prefer the highest-precision available source. If only a quantized artifact is available, a separate requantized copy can be tested as a clearly labeled fallback because quality may degrade more.
 4. **Try placements.** Measure each GPU alone, selected multi-GPU combinations, and the full selected group, plus optional CPU layer offload. Try tensor splitting only when the chosen runtime and model support it.
 5. **Vary context and KV-cache settings.** Record GPU-resident KV, quantized KV, and KV offload separately. CPU-executed layers and GPU access to host-resident weights are also distinct strategies.
 6. **Measure and compare.** Use the same fixed prompts and task checks. Collect per-GPU and system-memory peaks, prompt-processing speed, and generation speed.
@@ -121,8 +123,8 @@ Run the environment report from a terminal with:
 .venv/bin/model-cleaver --doctor
 ```
 
-The application is still an early scaffold. Its inventory has not yet been validated on other operating systems, GPU vendors, or unusual driver/toolkit combinations. No benchmark results are claimed.
+The application is still an early scaffold. Its inventory has not yet been validated on other operating systems, GPU vendors, or unusual driver/toolkit combinations.
 
 ## Project status
 
-A user-supplied Unsloth log documents a preliminary hybrid Inkling-2-Mini load, but no fixed-workload speed/quality benchmark or optimized full-GPU result has been established. The GUI now includes hardware/software inventory, model discovery, a modular fit-planning shell, a scrollable persistent output console, and before/after report placeholders. Automated optimization, real benchmark capture, and generating validated model variants remain future implementation work.
+A first controlled Inkling-2-Mini run is recorded in [the experiment folder](experiments/inkling-2-mini/README.md). Requantizing a separate IQ3_S-target candidate reduced file size by 28.5%; a matched two-GPU layer split measured 191.39 prompt / 25.68 generation tokens/sec versus 121.41 / 20.52 for the original at the same fit margin. The five fixed checks scored 5/5 for the candidate versus 4/5 for the original, while a small amount (189.79 MiB) remained CPU-mapped. This is a first local measurement, not a general quality-retention estimate. The GUI still has planning placeholders; automation and benchmark capture are future implementation work.

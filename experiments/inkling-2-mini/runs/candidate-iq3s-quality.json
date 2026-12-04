@@ -1,0 +1,141 @@
+{
+  "suite": "model-cleaver-inkling-2-mini-v1",
+  "started_utc": "2026-12-04T21:57:07.318514+00:00",
+  "endpoint": "http://127.0.0.1:19001/v1/chat/completions",
+  "temperature": 0,
+  "max_tokens": 1024,
+  "reasoning_mode": "off",
+  "tasks": [
+    {
+      "id": "arithmetic_exact",
+      "prompt": "Compute 17 * 23 + 9 * 14. Return only JSON with one integer field named answer.",
+      "checks": [
+        "valid JSON",
+        "answer equals 517"
+      ],
+      "output": "{\"answer\":517}",
+      "reasoning_content": "The user wants me to compute 17 * 23 + 9 * 14.\n\n17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391\n9 * 14 = 126\n391 + 126 = 517\n\nLet me verify: 17*23: 10*23=230, 7*23=161, total 391. Yes.\n9*14 = 126. 391+126 = 517.\n\nReturn only JSON with one integer field named answer.",
+      "raw_message": {
+        "role": "assistant",
+        "content": "{\"answer\":517}",
+        "reasoning_content": "The user wants me to compute 17 * 23 + 9 * 14.\n\n17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391\n9 * 14 = 126\n391 + 126 = 517\n\nLet me verify: 17*23: 10*23=230, 7*23=161, total 391. Yes.\n9*14 = 126. 391+126 = 517.\n\nReturn only JSON with one integer field named answer."
+      },
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 131,
+        "prompt_tokens": 38,
+        "total_tokens": 169,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "elapsed_seconds": 6.119
+    },
+    {
+      "id": "instruction_following",
+      "prompt": "Reply with exactly three lines and no extra text. Line 1: ALPHA. Line 2: 42. Line 3: DONE.",
+      "checks": [
+        "exactly three nonempty lines",
+        "lines exactly ALPHA, 42, DONE"
+      ],
+      "output": "ALPHA\n42\nDONE",
+      "reasoning_content": "The user asks: \"Reply with exactly three lines and no extra text. Line 1: ALPHA. Line 2: 42. Line 3: DONE.\" This is a straightforward formatting request. Need answer exactly three lines, no extra text. Ensure no additional explanation. Final should contain exactly:\nALPHA\n42\nDONE\nNo code block. Exactly three lines. Need be careful final channel only. Done.",
+      "raw_message": {
+        "role": "assistant",
+        "content": "ALPHA\n42\nDONE",
+        "reasoning_content": "The user asks: \"Reply with exactly three lines and no extra text. Line 1: ALPHA. Line 2: 42. Line 3: DONE.\" This is a straightforward formatting request. Need answer exactly three lines, no extra text. Ensure no additional explanation. Final should contain exactly:\nALPHA\n42\nDONE\nNo code block. Exactly three lines. Need be careful final channel only. Done."
+      },
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 103,
+        "prompt_tokens": 46,
+        "total_tokens": 149,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 4.527
+    },
+    {
+      "id": "reading_recall",
+      "prompt": "Read this note: The observatory moved its public telescope session from Friday to Sunday because the roof repairs need one more day. The session begins at 8:30 pm, and visitors should bring a red ticket. Return JSON with keys day, time, ticket_color, and reason.\n\nNote: The observatory moved its public telescope session from Friday to Sunday because the roof repairs need one more day. The session begins at 8:30 pm, and visitors should bring a red ticket.",
+      "checks": [
+        "valid JSON",
+        "day is Sunday",
+        "time is 8:30 pm",
+        "ticket_color is red",
+        "reason mentions roof repairs needing one more day"
+      ],
+      "output": "{\n  \"day\": \"Sunday\",\n  \"time\": \"8:30 pm\",\n  \"ticket_color\": \"red\",\n  \"reason\": \"roof repairs need one more day\"\n}",
+      "reasoning_content": "The user wants me to read a note and return JSON with keys day, time, ticket_color, and reason.\n\nNote: \"The observatory moved its public telescope session from Friday to Sunday because the roof repairs need one more day. The session begins at 8:30 pm, and visitors should bring a red ticket.\"\n\nExtract:\n- day: Sunday (moved from Friday to Sunday)\n- time: 8:30 pm\n- ticket_color: red\n- reason: roof repairs need one more day / roof repairs need one more day\n\nNeed to return JSON. Should be valid JSON. No extra text? The user says \"Return JSON\". I'll output just JSON.\n\nReason could be \"roof repairs need one more day\" or \"the roof repairs need one more day\". Keep concise.\n\nEnsure JSON string values. Use lowercase? ticket_color: \"red\". time: \"8:30 pm\". day: \"Sunday\". reason: \"roof repairs need one more day\".\n\nFinal only JSON.",
+      "raw_message": {
+        "role": "assistant",
+        "content": "{\n  \"day\": \"Sunday\",\n  \"time\": \"8:30 pm\",\n  \"ticket_color\": \"red\",\n  \"reason\": \"roof repairs need one more day\"\n}",
+        "reasoning_content": "The user wants me to read a note and return JSON with keys day, time, ticket_color, and reason.\n\nNote: \"The observatory moved its public telescope session from Friday to Sunday because the roof repairs need one more day. The session begins at 8:30 pm, and visitors should bring a red ticket.\"\n\nExtract:\n- day: Sunday (moved from Friday to Sunday)\n- time: 8:30 pm\n- ticket_color: red\n- reason: roof repairs need one more day / roof repairs need one more day\n\nNeed to return JSON. Should be valid JSON. No extra text? The user says \"Return JSON\". I'll output just JSON.\n\nReason could be \"roof repairs need one more day\" or \"the roof repairs need one more day\". Keep concise.\n\nEnsure JSON string values. Use lowercase? ticket_color: \"red\". time: \"8:30 pm\". day: \"Sunday\". reason: \"roof repairs need one more day\".\n\nFinal only JSON."
+      },
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 288,
+        "prompt_tokens": 117,
+        "total_tokens": 405,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 12.478
+    },
+    {
+      "id": "code_generation",
+      "prompt": "Write a Python function `normalize_words(text)` that lowercases text, treats any run of non-letters as a separator, and returns the words as a list. Return code only. It must map `Hello, GPU-world!` to `['hello', 'gpu', 'world']`.",
+      "checks": [
+        "valid Python",
+        "handles punctuation and repeated separators",
+        "passes the stated example"
+      ],
+      "output": "",
+      "reasoning_content": "The user wants a Python function `normalize_words(text)` that:\n- lowercases text\n- treats any run of non-letters as a separator\n- returns the words as a list\n- maps `Hello, GPU-world!` to `['hello', 'gpu', 'world']`\n- Return code only.\n\nNeed to be careful: \"non-letters\" — should we use str.isalpha() or regex [^a-zA-Z]? The example uses ASCII. \"any run of non-letters\" — letters could include Unicode letters. The phrase \"non-letters\" suggests anything not a letter. Using regex `[^\\w]` would treat underscore as separator but \\w includes digits and underscore; digits are non-letters, so they should be separators. Better to use `[^\\w]`? No. Use `[^A-Za-z]`? That would treat digits as separators (good) but also treat Unicode letters as separators (bad if text has accented letters). The requirement says non-letters; in Python, `str.isalpha()` returns True for Unicode letters. So a robust implementation: split on any run of characters where not ch.isalpha(). Could use regex `[^\\w]+`? No.\n\nSimplest: `re.findall(r\"[^\\W\\d_]+\", text.lower())`? That's messy. Better: `re.findall(r\"[^\\W\\d_]+\", ...)` no.\n\nUse `re.findall(r\"[^\\W\\d_]+\", text.lower())` — that's `[^\\W\\d_]` which is letters only (since \\W is non-word, \\d digits, _ underscore). Actually `[^\\W\\d_]` = not (non-word or digit or underscore) = word chars that are not digit or underscore = letters (including Unicode? In Python re, \\w matches Unicode word chars by default for str). So `[^\\W\\d_]` matches Unicode letters. But simpler: `re.findall(r\"[^\\W\\d_]+\", text.lower())`. Hmm.\n\nAlternative: `re.findall(r\"[a-z]+\", text.lower())` — but that only matches ASCII letters after lowercasing; Unicode letters like 'é' would be treated as separators. The example only needs ASCII. But \"non-letters\" suggests Unicode letters should be kept. To be safe, use `[^\\W\\d_]+` or use isalpha.\n\nActually simpler and clear: \n```python\nimport re\n\ndef normalize_words(text):\n    return re.findall(r\"[^\\W\\d_]+\", text.lower())\n```\nWait, `[^\\W\\d_]` — let's verify: \\W is [^a-zA-Z0-9_] (non-word). \\d is digits. _ is underscore. So the negated class [^\\W\\d_] matches characters that are not non-word, not digit, not underscore. Non-word = not word char. So not non-word = word char. Word char = [a-zA-Z0-9_] (plus Unicode). Then exclude digits and underscore → letters. Yes, matches letters (Unicode). Good.\n\nBut maybe cleaner: `re.findall(r\"[^\\W\\d_]+\", text.lower())`. Alternatively use `re.split` and filter: `[w for w in re.split(r\"\\W+\", text.lower()) if w]` — but \\W includes digits as separators? \\W is non-word, so digits are non-word → separators. Good. But underscore is a word char, so `re.split(r\"\\W+\", ...)` would keep underscores within words. The requirement says any run of non-letters is a separator; underscore is a non-letter, so it should be a separator. So `\\W+` is wrong (keeps underscores). Use `[^\\w]`? No.\n\nBetter: `re.split(r\"[^\\w]+\", ...)` no.\n\nUse `re.findall(r\"[^\\W\\d_]+\", text.lower())`. Or",
+      "raw_message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "The user wants a Python function `normalize_words(text)` that:\n- lowercases text\n- treats any run of non-letters as a separator\n- returns the words as a list\n- maps `Hello, GPU-world!` to `['hello', 'gpu', 'world']`\n- Return code only.\n\nNeed to be careful: \"non-letters\" — should we use str.isalpha() or regex [^a-zA-Z]? The example uses ASCII. \"any run of non-letters\" — letters could include Unicode letters. The phrase \"non-letters\" suggests anything not a letter. Using regex `[^\\w]` would treat underscore as separator but \\w includes digits and underscore; digits are non-letters, so they should be separators. Better to use `[^\\w]`? No. Use `[^A-Za-z]`? That would treat digits as separators (good) but also treat Unicode letters as separators (bad if text has accented letters). The requirement says non-letters; in Python, `str.isalpha()` returns True for Unicode letters. So a robust implementation: split on any run of characters where not ch.isalpha(). Could use regex `[^\\w]+`? No.\n\nSimplest: `re.findall(r\"[^\\W\\d_]+\", text.lower())`? That's messy. Better: `re.findall(r\"[^\\W\\d_]+\", ...)` no.\n\nUse `re.findall(r\"[^\\W\\d_]+\", text.lower())` — that's `[^\\W\\d_]` which is letters only (since \\W is non-word, \\d digits, _ underscore). Actually `[^\\W\\d_]` = not (non-word or digit or underscore) = word chars that are not digit or underscore = letters (including Unicode? In Python re, \\w matches Unicode word chars by default for str). So `[^\\W\\d_]` matches Unicode letters. But simpler: `re.findall(r\"[^\\W\\d_]+\", text.lower())`. Hmm.\n\nAlternative: `re.findall(r\"[a-z]+\", text.lower())` — but that only matches ASCII letters after lowercasing; Unicode letters like 'é' would be treated as separators. The example only needs ASCII. But \"non-letters\" suggests Unicode letters should be kept. To be safe, use `[^\\W\\d_]+` or use isalpha.\n\nActually simpler and clear: \n```python\nimport re\n\ndef normalize_words(text):\n    return re.findall(r\"[^\\W\\d_]+\", text.lower())\n```\nWait, `[^\\W\\d_]` — let's verify: \\W is [^a-zA-Z0-9_] (non-word). \\d is digits. _ is underscore. So the negated class [^\\W\\d_] matches characters that are not non-word, not digit, not underscore. Non-word = not word char. So not non-word = word char. Word char = [a-zA-Z0-9_] (plus Unicode). Then exclude digits and underscore → letters. Yes, matches letters (Unicode). Good.\n\nBut maybe cleaner: `re.findall(r\"[^\\W\\d_]+\", text.lower())`. Alternatively use `re.split` and filter: `[w for w in re.split(r\"\\W+\", text.lower()) if w]` — but \\W includes digits as separators? \\W is non-word, so digits are non-word → separators. Good. But underscore is a word char, so `re.split(r\"\\W+\", ...)` would keep underscores within words. The requirement says any run of non-letters is a separator; underscore is a non-letter, so it should be a separator. So `\\W+` is wrong (keeps underscores). Use `[^\\w]`? No.\n\nBetter: `re.split(r\"[^\\w]+\", ...)` no.\n\nUse `re.findall(r\"[^\\W\\d_]+\", text.lower())`. Or"
+      },
+      "finish_reason": "length",
+      "usage": {
+        "completion_tokens": 1024,
+        "prompt_tokens": 85,
+        "total_tokens": 1109,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 43.09
+    },
+    {
+      "id": "multi_step_reasoning",
+      "prompt": "A workshop has 7 boxes with 18 bolts each. It uses 29 bolts to repair a machine, then splits the remaining bolts equally among 5 kits. How many bolts go in each kit, and how many are left over? Return only JSON with integer fields per_kit and leftover.",
+      "checks": [
+        "valid JSON",
+        "per_kit equals 19",
+        "leftover equals 2"
+      ],
+      "output": "{\"per_kit\":19,\"leftover\":2}",
+      "reasoning_content": "We need answer math. Need compute. Workshop has 7 boxes *18 bolts =126. Uses 29 -> remaining 97. Splits equally among 5 kits: 5*19=95, remainder 2. per_kit=19 leftover=2. Need return only JSON with integer fields per_kit and leftover. No extra text. Ensure valid JSON.",
+      "raw_message": {
+        "role": "assistant",
+        "content": "{\"per_kit\":19,\"leftover\":2}",
+        "reasoning_content": "We need answer math. Need compute. Workshop has 7 boxes *18 bolts =126. Uses 29 -> remaining 97. Splits equally among 5 kits: 5*19=95, remainder 2. per_kit=19 leftover=2. Need return only JSON with integer fields per_kit and leftover. No extra text. Ensure valid JSON."
+      },
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 109,
+        "prompt_tokens": 84,
+        "total_tokens": 193,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 5.016
+    }
+  ],
+  "finished_utc": "2026-12-04T21:58:18.548646+00:00"
+}

@@ -15,6 +15,31 @@ Use these status labels in future results:
 
 "Documented" is not evidence that a method works well on a particular card or model.
 
+## Benchmark and recommendation method
+
+Keep quality, speed, model-file size, loaded/peak memory, and CPU spill as separate dimensions. For each candidate, run the same short fixed task suite first, then use a standardized harness on finalists. `lm-evaluation-harness` is a practical starting point for broad task coverage; pin its commit, task/dataset revisions, few-shot settings, tokenizer/chat template, and generation options. Retain task-level scores and the local project checks instead of describing results as a single percentage of general capability.
+
+For llama.cpp, use repeated `llama-bench` prompt-processing (`pp`) and generation (`tg`) runs with fixed token lengths and settings. If measuring an API server, add AIPerf for time-to-first-token, inter-token latency, request latency, and throughput. Compare a source model's ordinary hybrid baseline with every candidate on the same hardware, prompt, context, batch, and cache settings whenever supported. Run and save a baseline first; generate every weight candidate independently from the pinned original.
+
+Rank candidates on a graph/table with task quality and speed as primary axes and model size, CPU spill, and per-GPU peak memory available in point details. A Pareto frontier can show candidates that cannot improve one metric without worsening another. A user may prefer a nearly-GPU-resident hybrid candidate if it preserves more quality or is faster than the fully GPU-resident option; full GPU placement is a waypoint, not an automatic winner. Recommendations should state their measured basis and honor a user-selected quality floor or speed preference.
+
+Before long campaigns, offer a quiet-system preflight: recommend rebooting or closing unnecessary applications, inspect active GPU memory/processes, CPU load, RAM/swap, and temperatures, then label noisy runs. Do not force a reboot or stop unrelated processes. Save each completed run so overnight campaigns can resume after interruption.
+
+### Deterministic planner outline
+
+The eventual optimizer should be a state machine, not an AI-generated recommendation. Version the rules and record their inputs and transitions so a campaign can be replayed:
+
+1. **Inventory/preflight:** snapshot devices, runtime capabilities, free memory, context/KV options, and background load.
+2. **Baseline:** run the selected original model with the agreed workload and quality checks.
+3. **Generate candidates:** enumerate compatible quantization formats and runtime-only placement/context/cache settings separately; derive every weight variant from the pinned original.
+4. **Screen:** reject unsupported formats and configurations that violate measured per-device budgets; run the short fixed benchmark on remaining candidates.
+5. **Evaluate finalists:** run broader quality checks and repeated speed/memory measurements for candidates near the quality floor or fit boundary.
+6. **Choose/stop:** present the Pareto frontier and marginal gains. Stop when no candidate improves the user-selected objective enough, quality falls below the configured floor, or the compatible search space is exhausted.
+
+Use deterministic tie-breakers and never silently invent an objective. The user can choose, for example, maximize generation speed while retaining at least a selected quality score, or minimize CPU-executed layers while remaining within a speed tolerance. Show the rule, measured inputs, and rejected alternatives behind each recommendation. A sample recommendation should identify quantization and split settings, context/KV settings, artifact size, per-GPU peaks, quality delta, speed delta, and CPU weight placement. Distinguish weights stored in host memory but fetched by GPU from layers actually executed on CPU; “14% CPU share” is too ambiguous unless the metric is defined.
+
+Measure diminishing returns from successive candidates (such as quality-score change per GiB saved or tokens/sec gained per additional quality point lost), but retain the underlying dimensions and task-level results. The graph should show the measured frontier and the chosen point, rather than implying one universal best model.
+
 ## Methods that change runtime memory or placement
 
 | Method | What it can change | Main tradeoff or compatibility check | First useful measurement |
@@ -48,6 +73,10 @@ llama.cpp documents layer, row, and tensor modes, per-device split ratios, conte
 | File sharding / split GGUF | Helps distribute or manage files and conversion memory | Sharding a file does not itself reduce the model's total weights or runtime memory | Record shards as one model artifact group; measure loaded memory independently |
 
 llama.cpp's quantizer supports mixed tensor types, target bits-per-weight/size, calibration importance matrices, and advanced layer-pruning options. Its docs warn that requantizing an already low-bit artifact can severely harm quality; create each variant from the same higher-precision source. The importance-matrix workflow is documented in [quantization](https://github.com/ggml-org/llama.cpp/tree/master/tools/quantize) and [imatrix](https://github.com/ggml-org/llama.cpp/tree/master/tools/imatrix). Use perplexity as one diagnostic, not a substitute for fixed task checks; llama.cpp notes perplexity is not directly comparable across different tokenizers in its [perplexity guide](https://github.com/ggml-org/llama.cpp/tree/master/tools/perplexity).
+
+### Local measurement: Inkling 2 Mini requantization
+
+On 2026-12-04, the local llama.cpp build requantized a separate copy of the existing 17.63 GB `Q4_K_XL` GGUF using `--allow-requantize` and an `IQ3_S` target. The candidate was 12.61 GB (28.5% smaller), with 24 of 744 tensors falling back to IQ4_NL. At 8K context and a matched 512 MiB fit margin, CPU-mapped model buffers fell from 4,601.44 MiB to 189.79 MiB; prompt speed measured 121.41 to 191.39 tokens/sec and generation 20.52 to 25.68 tokens/sec. The five functional checks scored 4/5 on the original and 5/5 on the candidate; this small suite is not a broad quality-retention claim. The original file hash remained unchanged. Full commands, hashes, raw outputs, memory logs, and limitations are in the [Inkling 2 Mini experiment record](experiments/inkling-2-mini/README.md).
 
 For Transformers/bitsandbytes, Hugging Face documents NF4, FP4, nested quantization, and 4-bit compute dtype choices in its [quantization guide](https://huggingface.co/docs/transformers/main/quantization). Its current [bitsandbytes installation matrix](https://huggingface.co/docs/bitsandbytes/installation) says NF4/FP4 and 8-bit optimizer/quantization support starts at NVIDIA compute capability 6.0, while LLM.int8() needs 7.5. That minimum does not guarantee a particular wheel contains Pascal kernels: check the wheel's CUDA build targets or build the package for the actual device.
 
@@ -124,8 +153,9 @@ The tracker also records PrismML's Ternary Bonsai 2 27B report: 1.72-bit weights
 2. Save the ordinary Inkling-2-Mini hybrid load as the baseline, including exact CPU/GPU tensor placement, context, KV type, memory per device/system, prompt speed, generation speed, and fixed task checks.
 3. Without changing the model file, sweep context, batch/microbatch, and supported KV-cache formats. Save resolved runtime settings for each run.
 4. Compare measured GPU splits on each card individually and together. Start with layer placement and weighted ratios; try tensor mode only if model architecture and build support it.
-5. Quantize from the same original source in descending bit levels. Add an importance matrix or mixed tensor types only after establishing plain-quant baselines.
-6. Evaluate CPU/expert offload separately as a speed/quality tradeoff. Keep it distinct from all-weights-on-GPU results.
-7. Only if quantization and placement fail the chosen quality target, branch to structured pruning or distillation. Treat a LoRA run as behavior adaptation; measure its merged/quantized result for deployment size.
+5. For multi-GPU runs, repeat a matched order test with the same physical GPUs reversed. Record UUID/PCI bus identity, runtime order, resolved layer/tensor split, and per-card peak memory. Reverse explicit split ratios too, so each physical card receives the same intended share. Order can affect automatic allocation or mapping, so measure it rather than assuming it helps.
+6. Quantize from the same original source in descending bit levels. Add an importance matrix or mixed tensor types only after establishing plain-quant baselines.
+7. Evaluate CPU/expert offload separately as a speed/quality tradeoff. Keep it distinct from all-weights-on-GPU results.
+8. Only if quantization and placement fail the chosen quality target, branch to structured pruning or distillation. Treat a LoRA run as behavior adaptation; measure its merged/quantized result for deployment size.
 
 This order favors quick, reversible experiments before model-changing methods. Update it as compatible runtimes and measured results accumulate.

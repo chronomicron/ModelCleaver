@@ -1,0 +1,16 @@
+ggml_cuda_init: found 2 CUDA devices (Total VRAM: 16205 MiB):
+  Device 0: NVIDIA GeForce GTX 1070 Ti, compute capability 6.1, VMM: yes, VRAM: 8098 MiB
+  Device 1: NVIDIA GeForce GTX 1070, compute capability 6.1, VMM: yes, VRAM: 8107 MiB
+load_backend: loaded CUDA backend from /home/omoikane/.unsloth/llama.cpp/build/bin/libggml-cuda.so
+load_backend: loaded RPC backend from /home/omoikane/.unsloth/llama.cpp/build/bin/libggml-rpc.so
+load_backend: loaded CPU backend from /home/omoikane/.unsloth/llama.cpp/build/bin/libggml-cpu-haswell.so
+llama-bench: benchmark 1/2: starting
+llama-bench: benchmark 1/2: warmup prompt run
+llama-bench: benchmark 1/2: prompt run 1/3
+llama-bench: benchmark 1/2: prompt run 2/3
+llama-bench: benchmark 1/2: prompt run 3/3
+llama-bench: benchmark 2/2: starting
+llama-bench: benchmark 2/2: warmup generation run
+llama-bench: benchmark 2/2: generation run 1/3
+llama-bench: benchmark 2/2: generation run 2/3
+llama-bench: benchmark 2/2: generation run 3/3

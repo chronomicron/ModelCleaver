@@ -1,0 +1,12 @@
+ggml_cuda_init: found 2 CUDA devices (Total VRAM: 16205 MiB):
+  Device 0: NVIDIA GeForce GTX 1070 Ti, compute capability 6.1, VMM: yes, VRAM: 8098 MiB
+  Device 1: NVIDIA GeForce GTX 1070, compute capability 6.1, VMM: yes, VRAM: 8107 MiB
+load_backend: loaded CUDA backend from /home/omoikane/.unsloth/llama.cpp/build/bin/libggml-cuda.so
+load_backend: loaded RPC backend from /home/omoikane/.unsloth/llama.cpp/build/bin/libggml-rpc.so
+load_backend: loaded CPU backend from /home/omoikane/.unsloth/llama.cpp/build/bin/libggml-cpu-haswell.so
+llama-bench: benchmark 1/2: starting
+ggml_backend_cuda_buffer_type_alloc_buffer: allocating 3656.76 MiB on device 0: cudaMalloc failed: out of memory
+ggml_gallocr_reserve_n_impl: failed to allocate CUDA0 buffer of size 3834393984
+graph_reserve: failed to allocate compute buffers
+llama_init_from_model: failed to initialize the context: failed to allocate compute pp buffers
+llama_bench: error: failed to create context with model '/home/omoikane/AIML/models/Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf'

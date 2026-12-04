@@ -1,0 +1,111 @@
+{
+  "suite": "model-cleaver-inkling-2-mini-v1",
+  "started_utc": "2026-12-04T21:35:24.276485+00:00",
+  "endpoint": "http://127.0.0.1:19001/v1/chat/completions",
+  "temperature": 0,
+  "max_tokens": 128,
+  "reasoning_mode": "off",
+  "tasks": [
+    {
+      "id": "arithmetic_exact",
+      "prompt": "Compute 17 * 23 + 9 * 14. Return only JSON with one integer field named answer.",
+      "checks": [
+        "valid JSON",
+        "answer equals 517"
+      ],
+      "output": "",
+      "finish_reason": "length",
+      "usage": {
+        "completion_tokens": 128,
+        "prompt_tokens": 38,
+        "total_tokens": 166,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "elapsed_seconds": 7.533
+    },
+    {
+      "id": "instruction_following",
+      "prompt": "Reply with exactly three lines and no extra text. Line 1: ALPHA. Line 2: 42. Line 3: DONE.",
+      "checks": [
+        "exactly three nonempty lines",
+        "lines exactly ALPHA, 42, DONE"
+      ],
+      "output": "ALPHA\n42\nDONE",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 102,
+        "prompt_tokens": 46,
+        "total_tokens": 148,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 5.709
+    },
+    {
+      "id": "reading_recall",
+      "prompt": "Read this note: The observatory moved its public telescope session from Friday to Sunday because the roof repairs need one more day. The session begins at 8:30 pm, and visitors should bring a red ticket. Return JSON with keys day, time, ticket_color, and reason.\n\nNote: The observatory moved its public telescope session from Friday to Sunday because the roof repairs need one more day. The session begins at 8:30 pm, and visitors should bring a red ticket.",
+      "checks": [
+        "valid JSON",
+        "day is Sunday",
+        "time is 8:30 pm",
+        "ticket_color is red",
+        "reason mentions roof repairs needing one more day"
+      ],
+      "output": "",
+      "finish_reason": "length",
+      "usage": {
+        "completion_tokens": 128,
+        "prompt_tokens": 117,
+        "total_tokens": 245,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 7.803
+    },
+    {
+      "id": "code_generation",
+      "prompt": "Write a Python function `normalize_words(text)` that lowercases text, treats any run of non-letters as a separator, and returns the words as a list. Return code only. It must map `Hello, GPU-world!` to `['hello', 'gpu', 'world']`.",
+      "checks": [
+        "valid Python",
+        "handles punctuation and repeated separators",
+        "passes the stated example"
+      ],
+      "output": "",
+      "finish_reason": "length",
+      "usage": {
+        "completion_tokens": 128,
+        "prompt_tokens": 85,
+        "total_tokens": 213,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 7.655
+    },
+    {
+      "id": "multi_step_reasoning",
+      "prompt": "A workshop has 7 boxes with 18 bolts each. It uses 29 bolts to repair a machine, then splits the remaining bolts equally among 5 kits. How many bolts go in each kit, and how many are left over? Return only JSON with integer fields per_kit and leftover.",
+      "checks": [
+        "valid JSON",
+        "per_kit equals 19",
+        "leftover equals 2"
+      ],
+      "output": "{\"per_kit\":19,\"leftover\":2}",
+      "finish_reason": "stop",
+      "usage": {
+        "completion_tokens": 121,
+        "prompt_tokens": 84,
+        "total_tokens": 205,
+        "prompt_tokens_details": {
+          "cached_tokens": 12
+        }
+      },
+      "elapsed_seconds": 7.307
+    }
+  ],
+  "finished_utc": "2026-12-04T21:36:00.283970+00:00"
+}
