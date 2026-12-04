@@ -78,7 +78,7 @@ Changes to model weights are recorded separately from runtime-only changes. Full
 
 ## Planned milestones
 
-See [ROADMAP.md](ROADMAP.md) for development phases and [RELATED_WORK.md](RELATED_WORK.md) for existing tools, compatibility notes, and research leads.
+See [ROADMAP.md](ROADMAP.md) for development phases, [OPTIMIZATION_PLAYBOOK.md](OPTIMIZATION_PLAYBOOK.md) for methods and experiment priorities, and [RELATED_WORK.md](RELATED_WORK.md) for existing tools, compatibility notes, and research leads.
 
 1. **Hardware and runtime inventory:** scan the Linux Mint host and select a model/runtime combination with tested support for the detected devices.
 2. **Capacity baseline:** measure representative candidates on each GPU alone and on selected multi-GPU combinations at several context lengths. Include fully GPU-resident and optional hybrid runs.
@@ -99,25 +99,30 @@ The useful limit is not merely the largest model that starts. It is the largest 
 
 ## GUI scaffold
 
-The first Python GUI scaffold separates hardware discovery, dependency checks, local model discovery, settings persistence, and UI pages so workflow sections can be added or replaced independently. The current screens are Hardware, Software and Tools, Models, Fit Plan, Benchmarks, and Diagnostics. Hardware and software inventory are read-only; the later workflow screens are labeled placeholders until their measurement methods are implemented.
+The Python GUI uses a modular three-panel workspace: scrollable category cards at left, a central work area, and an optimization-plan panel at right. A compact title/menu row sits above the workspace. The dark graphite styling uses beveled metallic surfaces, subtle fasteners, teal highlights, and restrained orange/red status accents. The central area can be resized above a terminal-style output panel.
 
-The Hardware page highlights the host, CPU, RAM, and selected GPU devices, with a collapsible details card. The Software and Tools page has separate status, version, and location columns. The Models page scans common local folders, including the Hugging Face cache and Unsloth’s local storage, and allows additional folders to be entered or browsed. It filters common package/cache files, shows an inferred model name beside each weight artifact, and uses smaller units for small files. It only lists local artifacts; it does not download or alter model files. Each completed scan immediately writes the artifact names, formats, sizes, and paths to the JSON profile, along with the search folders. GPU choices, visible hardware details, active tab, and window geometry are also saved when a scan completes and when the application closes. Profiles can be loaded or exported from the Profile menu.
+The output panel has vertical and horizontal scrollbars, preserves the user's scroll position as new output arrives, shows activity elapsed time while a job is active, and writes a separate session log under the platform's application-data directory. “Clear view” clears only the visible text; the saved session log remains available through “Open log folder.” The optimization panel describes the intended unattended workflow: capture a baseline, explore quantization/placement variants, validate quality, and save a before/after report. Start, Pause, and Stop are visible but disabled until an optimization worker is implemented. Fit Plan, Quantization, Placement, and Benchmarks are currently planning views; their pending values are not measurements.
+
+Hardware discovery, dependency checks, local model discovery, settings persistence, and UI pages remain separate modules so workflow sections can be added or replaced independently. The Hardware page highlights the host, CPU, RAM, and selected GPU devices, with a collapsible details card. The Software and Tools page has separate status, version, and location columns. The Models page scans common local folders, including the Hugging Face cache and Unsloth’s local storage, and allows additional folders to be entered or browsed. It filters common package/cache files, shows an inferred model name beside each weight artifact, and uses smaller units for small files. It only lists local artifacts; it does not download or alter model files. Each completed scan immediately writes the artifact names, formats, sizes, and paths to the JSON profile, along with the search folders. GPU choices, visible hardware details, active page, and window geometry are also saved when a scan completes and when the application closes. Profiles can be loaded or exported from the File menu.
 
 The diagnostic path uses only Python's standard library and remains available even when the Qt GUI dependency is missing. It reports package/tool versions and paths when found, and gives setup guidance for missing items. It never installs packages automatically. From the repository root:
 
 ```bash
-python -m pip install -e '.[gui]'
-model-cleaver
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[gui]'
+.venv/bin/model-cleaver
 ```
+
+This installs the Qt Core, GUI, and Widgets modules the app uses inside the checkout's `.venv`; it does not pull in Qt WebEngine. This avoids installing packages into Linux Mint's externally managed system Python. If creating the environment reports that `venv` or `ensurepip` is unavailable, install Mint's `python3-venv` package and repeat the commands. To launch the app later, from the repository root run `.venv/bin/model-cleaver`.
 
 Run the environment report from a terminal with:
 
 ```bash
-model-cleaver --doctor
+.venv/bin/model-cleaver --doctor
 ```
 
 The application is still an early scaffold. Its inventory has not yet been validated on other operating systems, GPU vendors, or unusual driver/toolkit combinations. No benchmark results are claimed.
 
 ## Project status
 
-A user-supplied Unsloth log documents a preliminary hybrid Inkling-2-Mini load, but no fixed-workload speed/quality benchmark or optimized full-GPU result has been established. The GUI currently provides the read-only hardware/software foundation and self-diagnostics; model discovery, fit planning, and benchmark capture remain future implementation work.
+A user-supplied Unsloth log documents a preliminary hybrid Inkling-2-Mini load, but no fixed-workload speed/quality benchmark or optimized full-GPU result has been established. The GUI now includes hardware/software inventory, model discovery, a modular fit-planning shell, a scrollable persistent output console, and before/after report placeholders. Automated optimization, real benchmark capture, and generating validated model variants remain future implementation work.

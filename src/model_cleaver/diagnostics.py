@@ -95,7 +95,7 @@ def run_diagnostics() -> list[Check]:
             detail="requires Python 3.10 or newer",
             guidance="Use Python 3.10 or newer for this project.",
         ),
-        _package_check("PySide6", "PySide6", required=True),
+        _package_check("PySide6-Essentials", "PySide6", required=True),
         _command_check("nvidia-smi"),
         _command_check("nvcc"),
         _command_check("llama-server"),

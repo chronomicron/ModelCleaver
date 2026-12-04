@@ -64,6 +64,8 @@ class _ScanWorker(QRunnable):
 class ModelsPage(QWidget):
     search_paths_changed = Signal(list)
     profile_save_requested = Signal()
+    activity_started = Signal(str)
+    activity_finished = Signal(str)
 
     def __init__(self, profile: AppProfile) -> None:
         super().__init__()
@@ -187,6 +189,7 @@ class ModelsPage(QWidget):
             return
         self.refresh_button.setEnabled(False)
         self.results_label.setText("Scanning selected folders for local model artifacts…")
+        self.activity_started.emit("Scanning model folders")
         worker = _ScanWorker(list(self.search_paths))
         self._scan_worker = worker
         worker.signals.finished.connect(self._scan_finished)
@@ -197,6 +200,7 @@ class ModelsPage(QWidget):
         self.refresh_button.setEnabled(True)
         if error:
             self.results_label.setText(f"The model scan could not finish: {error}")
+            self.activity_finished.emit(f"Model scan failed: {error}")
             return
         self._display_artifacts(artifacts)
         total_bytes = sum(item.size_bytes for item in artifacts)
@@ -214,6 +218,7 @@ class ModelsPage(QWidget):
         self.results_label.setText(
             f"Found {len(artifacts)} model weight file(s), {_human_size(total_bytes)} total. Saving profile…"
         )
+        self.activity_finished.emit(f"Model scan found {len(artifacts)} weight file(s).")
         self.profile_save_requested.emit()
 
     def set_profile_save_status(self, message: str) -> None:

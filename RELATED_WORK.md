@@ -1,6 +1,6 @@
 # Prior Work and Research Leads
 
-Research checked on 2026-12-03. This note records existing tools and reported results that can guide Model Cleaver's experiments. Documentation describes supported features; issue reports and forum posts are leads, not independently reproduced results.
+Research checked on 2026-12-04. This note records existing tools and reported results that can guide Model Cleaver's experiments. Documentation describes supported features; issue reports and forum posts are leads, not independently reproduced results.
 
 ## Findings at a glance
 
@@ -9,6 +9,17 @@ Research checked on 2026-12-03. This note records existing tools and reported re
 3. **Mismatched GPUs can work, but their memory and compute contributions differ.** A community post reports Qwen3.8-27B on an RTX 5060 Ti 16 GB plus GTX 1080 8 GB, using a custom build and uneven layer split.
 4. **Pascal makes the software stack a first-class project risk.** NVIDIA CUDA 13 no longer supports offline compilation below compute capability 7.5; CUDA 12.9 still lists Pascal 6.1. Current bitsandbytes documentation lists some quantization features for compute capability 6.0+, while LLM.int8 requires 7.5+.
 5. **Transformers/Accelerate is another placement path.** It supports explicit or automatically generated maps across GPU and CPU, with memory limits per device; sequential layer placement reduces transfers.
+
+## Community experiment tracker
+
+Keep external experiments as leads with the hardware, exact model/format, runtime settings, reported outcome, and what we would need to reproduce. Speeds and quality claims below are author-reported, not independently verified. This is a running tracker; add new entries here rather than mixing community numbers into Model Cleaver's own benchmark results.
+
+| Date checked | Project / report | Setup and method | Reported result | Follow-up for Model Cleaver |
+|---|---|---|---|---|
+| 2026-12-03 | [llama.cpp issue #32718: two GTX 1070s and Inkling 2 Mini](https://github.com/ggml-org/llama.cpp/issues/32718) | 2 × GTX 1070 8 GB, Pascal; CUDA 12.9; Inkling-2-Mini `UD-IQ3_XXS`; uneven layer split; local state-placement and CUDA-graph patches. | Reports 11.4 to 17.0 tok/s after the patches, with greedy outputs matching on three prompts. Related upstream PR #33198 remains a separate, unmerged lead. | Highest-priority hardware analogue. Reproduce upstream first, then apply each patch separately and record graph splits, quality, speed, and memory. Details are documented below. |
+| 2026-12-03 | [Qwen3.8-27B on RTX 5060 Ti + GTX 1080](https://www.reddit.com/r/LocalLLM/comments/1x5quun/running_qwen3827b_at_128k_context_on_an_rtx_5060/) | Mismatched 16 GB + 8 GB cards; custom llama.cpp CUDA build; uneven layer split `4,1`; Q8 KV; speculative decoding. | Community post reports ~21.9 tok/s at 128K. | Track as a mixed-generation placement example. The custom build and speculative decoding mean the speed cannot isolate the split strategy. |
+| 2026-12-04 | [Doğukan Ürker: MiniCPM5-15B-A2.5B on RTX 3060](https://x.com/DogukanUrker/status/2128790762590531681) ([profile mirror](https://teapawt.org/DogukanUrker)) | One RTX 3060 12 GB, 16 GB system RAM; llama.cpp `b12950`; official `Q4_K_M` GGUF; Q4_0 K/V cache; 15B total / 2.5B active MoE. At 262K context, all layers on GPU (`-ngl 99`, no CPU-MoE offload, `-ub 1024`). At 524K context, `--n-cpu-moe 7`, `-ub 256`. | Reports ~128 tok/s decode and ~1900 tok/s prompt evaluation at 262K fully on GPU; ~84 tok/s and ~850 tok/s at 524K with 7 of 27 expert layers on CPU. The author says benchmarks are forthcoming. | Strong comparison for context/KV budgeting and selective MoE expert offload. Re-run with a pinned llama.cpp build and fixed prompts; capture per-device peak VRAM, system RAM, prompt/decode timings, quality, and exact model hash. The single newer 12 GB card and new model architecture differ from our Pascal pair. |
+| 2026-12-04 | [Doğukan Ürker: Ternary Bonsai 2 27B on RTX 3060](https://teapawt.org/DogukanUrker) | One RTX 3060 12 GB; `Ternary-Bonsai-2-27B` at 1.72 bits/weight; custom PrismML `llama.cpp` fork and non-upstream ternary kernels; Q4 KV cache. | Reports 7.21 GB `PQ2_0` running at 220K context (~35 tok/s decode) and 5.95 GB `PTQ1_0` at 262K (~26 tok/s). The model maker separately claims 98.2% aggregate benchmark performance; that quality figure needs independent evaluation. | Investigate ternary/very-low-bit model formats as a model-specific path. Confirm Pascal kernel support, format compatibility, and quality on a fixed local task set before considering deployment. |
 
 ## Multi-GPU placement features
 
@@ -65,3 +76,5 @@ The [bitsandbytes installation guide](https://github.com/bitsandbytes-foundation
 ## Limits of this research
 
 These sources establish that useful tooling and near-hardware experiments exist. They do not determine the effective capacity, compatibility, or speed of the current Linux Mint host. The reported GTX 1070 results use two GTX 1070s rather than a GTX 1070 Ti + GTX 1070 pair, Windows rather than Mint, a specific model, an 8K context, and a local patch. Our hardware scan and baseline runs remain necessary.
+
+The MiniCPM5 and Ternary Bonsai results above are single-RTX-3060 reports on different model architectures and runtimes/settings. Treat them as leads for controlled reproduction, not as direct performance estimates for the current two-card setup. Community posts may describe newer model releases and custom kernels; preserve a tested-on date and exact source revision when we revisit them.
