@@ -256,3 +256,188 @@ Inputs: target model (or "newest model within X% of my VRAM"), budget, case/PSU/
 
 ## 9.10 One-sentence pitch to keep the project focused
 "Tell us your odd pile of GPUs; we tell you what's weird about it, find the newest model that's slightly too big for it, and shrink it to fit across every card as intelligently as the hardware allows."
+
+---
+
+# 10. The overnight "tune while I sleep" run, the benchmark suite, and showing the knee (added v5)
+
+## 10.1 The user story, as an engine spec
+Fresh reboot, nothing else running, user starts the app, picks a model, sets a **time budget** (1 hour at lunch, or 8 hours overnight) and presses Start. In the morning there is one report that says: *here is how the model behaves as we squeezed it, here is where it started to hurt (the knee), and here is the recipe I recommend for your rig.*
+
+State machine (extends the roadmap's planner):
+1. **Preflight:** snapshot hardware, idle VRAM per card, CPU/RAM/swap/temps, disk space. Label the run `clean` or `noisy` (do not kill other processes). Block system suspend for the duration (e.g. `systemd-inhibit` on Linux).
+2. **Reference run (step 0, "unmodified"):** load the model exactly as downloaded, with whatever placement fits (hybrid CPU spill is fine and is labeled). Run the full T1 suite and **generate the reference logits file** for KL divergence. Everything later is scored against this.
+3. **Squeeze loop** (section 10.4): downgrade, load, probe memory, benchmark, score, record. Repeat until the model is fully GPU-resident, then continue a few steps *past* fit so the knee is visible.
+4. **Refine** near the knee (bisect on bits/size) with the deeper tier (T2).
+5. **Report.**
+
+Time-aware behavior (**anytime algorithm**): always keep a valid best-so-far report on disk. A coarse ladder (about 5-6 points) goes first to find the knee region; remaining time is spent refining there. The planner estimates per-step cost from measurements (your logs: quantize ~8 min for 17 GB on 22 threads, model load ~35 s from page cache, bench ~1 min, eval minutes) and picks how many steps and which tiers fit the budget. A fast machine just gets more refinement points in the same time.
+
+Robustness for unattended runs: watchdog on server startup/hangs, OOM and driver-reset detection with automatic retry then skip-and-record, thermal guard (pause above a temperature, resume after cooldown), disk guard (each candidate GGUF is 12-17 GB: keep only the current one plus points on the Pareto front, delete others, since recipes can be rebuilt from the tensor cache), atomic checkpoint after every step so a crash or reboot resumes where it stopped.
+
+## 10.2 Is there a standard "calculate X and check it" test?
+No single standard exists. What people actually use, and what we should combine:
+
+| Need | Standard / well-known option | Notes for us |
+|---|---|---|
+| Speed | `llama-bench` pp/tg; time-to-first-token and inter-token latency for server use (AIPerf later) | measure at several context depths, not only depth 0 |
+| Quantization damage (the main one for this project) | **KL divergence vs the unmodified model**, top-1 token agreement, perplexity delta (`llama-perplexity --kl-divergence-base / --kl-divergence`) | cheapest, deterministic, no task needed, most sensitive to small damage. Reference logits file is large (scales with vocab size x tokens; Inkling's 200k vocab means use a modest corpus) [verify size on this build] |
+| Broad knowledge/reasoning | `lm-evaluation-harness`: MMLU / MMLU-Pro, ARC-Challenge, HellaSwag, WinoGrande, TruthfulQA, BBH | multiple-choice log-likelihood tasks are fast (no generation) [verify llama.cpp server support in the harness] |
+| Math | GSM8K, MATH subsets | generation-heavy; costly with reasoning models |
+| Code | HumanEval / MBPP (executed against tests), LiveCodeBench | needs a sandboxed executor |
+| Instruction following | **IFEval** (programmatically verifiable constraints) | good: no LLM judge needed |
+| Long context | needle-in-a-haystack, RULER-style retrieval/aggregation | also stresses KV-cache quantization |
+| Chat quality | MT-Bench / Arena-style | needs an LLM judge; skip by default (non-deterministic) |
+All published sets can be contaminated or saturated, and are costly at full size. So combine **sampled standard tasks** with our own **generated, verifiable probes**.
+
+## 10.3 "CleaverBench": generated, verifiable probes (your pi idea, made rigorous)
+Design rules: procedural generators with a seed (infinitely many fresh instances, no contamination), **answers computed locally** (so ground truth is exact), **scored with code, not an LLM**, **graded where possible** (partial credit, difficulty ladders), temperature 0, fixed seeds, repeated.
+
+Probe families:
+- **Memorization decay probe (your pi example):** "Give the first 100 digits of pi" (also e, sqrt 2, golden ratio, first N primes, factorials, powers of 2). Score = length of the correct prefix, not pass/fail. Rare-fact recall is typically among the first things quantization degrades, so this is a sensitive canary. Ground truth from `mpmath`.
+- **Computation via code:** "Write a function that returns the Nth digit of pi" or "compute pi to 50 digits with the standard library"; we execute it in a sandbox with a timeout and compare to the truth. This tests coding+reasoning rather than memory.
+- **Arithmetic ladder:** add / multiply / divide with 2, 4, 8, 16, 32 digits. Report the **break-point difficulty** (highest level with >=80% correct). A curve is far more sensitive to damage than one fixed question.
+- **Word problems (GSM8K-style, generated templates)** with a verifiable numeric answer; multi-step variants with 2-6 steps.
+- **Exact-format tasks:** valid JSON against a schema, exact line counts, case/format transforms, regex-checkable outputs (your current 5 tasks live here).
+- **String and list manipulation:** reverse, sort, dedupe, count letters/words, variable tracking across steps ("x=3; y=x+2; ...").
+- **Logic/constraint puzzles** from a generator (small zebra puzzles, Sudoku 4x4/6x6, graph reachability) with unique, checkable solutions.
+- **Needle-in-a-haystack grid:** context lengths (e.g. 1K, 4K, 8K, up to what the rig allows) x needle depths (10/50/90%); also multi-needle. Directly shows KV-cache and long-context effects, and **context-length headroom** the recipe leaves.
+- **Code with hidden unit tests:** about 20-30 small function specs we write once (kept private to the suite version), executed in a sandbox.
+- **IFEval-style constraint following** (word counts, forbidden words, formatting), verifiable by code.
+- **Bring-your-own prompts:** user supplies domain prompts with a reference answer plus a scorer (exact / regex / unit-test / reference-logprob), so a user who cares about, say, SQL or translation can test that.
+
+Better metrics than pass/fail (reduce noise so fewer items are needed):
+- **Reference log-probability:** mean log-prob the model assigns to the known correct answer tokens. Continuous, smooth, available even when sampling is greedy.
+- **Paired comparison against the reference run on the same items** (McNemar test / paired bootstrap): a small drop is detectable with about 100-200 items instead of thousands. Always report 95% intervals and mark "no detectable change" honestly.
+- **Same-answer agreement with the reference model** (do both give identical outputs?) as a cheap behavioral drift measure.
+
+## 10.4 Speed is more than tokens/s
+Record, per step:
+- pp and tg tokens/s at **depth 0, 4K, 16K, max-fit** (decode slowing with context was reported for this model family)
+- time-to-first-token for a 512 and a 4K prompt; inter-token latency p50/p95 (stalls from CPU-offloaded experts show up as jitter, not in the mean)
+- model load time, peak per-GPU memory, CPU-resident bytes (defined: by-design vs overflow), GPU temps/clocks/power and throttle flags
+- **sustained** speed over a 2-3 minute generation (thermals on old cards)
+- **tokens spent per answer**, including hidden reasoning tokens, and **time to a correct answer** on the probes. Derived "effective" metric: **correct answers per minute** = accuracy x throughput; this answers your "tokens/s alone isn't enough" directly, because a model that is 5% faster but fails more probes loses.
+- context headroom: maximum context that still fits at F16/Q8/Q4 KV.
+
+## 10.5 Suite tiers (time-boxed; the budget picks how deep each step goes)
+| Tier | Purpose | Contents (indicative) | Time on a rig like yours |
+|---|---|---|---|
+| T0 smoke | does it load and answer | load, 1 sanity prompt, memory probe, pp/tg short | ~1-2 min |
+| T1 screening | every step | KLD on ~20-40 chunks x 512, 60-100 generated probes across families, pp/tg + TTFT, 2-4K needle | ~5-10 min |
+| T2 refine | steps near the knee and the final candidates | KLD larger corpus, 300+ probes, needle grid to rig max, code-with-tests, 100-200 item subsets of 3-4 lm-eval tasks, depth-sweep speed | ~30-60 min |
+| T3 full | optional, finalists only | wider lm-eval, IFEval full, repeated runs | hours |
+Tune the numbers after measuring; reasoning-style models inflate generation time, so offer a "thinking off/on" switch and record it as a variable.
+
+## 10.6 The squeeze loop (iterative cutting, in damage order)
+- Start from the reference recipe (source types). Each iteration **downgrades the tensor group with the lowest predicted damage per GiB saved** (damage from the cached per-class sensitivity data, section 2.3; first run measures it), then re-probes real memory. This is the inverse of the "greedy upgrade" planner, and its natural output is a monotone ladder of recipes from "no change" to "fits with margin" and a bit beyond.
+- Free cuts first (things not in VRAM, redundant precision such as oversized embeddings or Q8 where Q6 is indistinguishable), then experts, with sensitive classes (router, attention, output head, looped blocks) last.
+- Each step is a **row** in the results table: what changed vs the previous step (recipe diff), GiB freed, GPU-resident %, per-GPU peak, tokens/s, KLD, probe scores, CI, time spent.
+- Stop conditions: fully GPU-resident with the requested context and margin **and** at least K steps beyond (to prove the knee), quality floor crossed, time budget used, or no cut left.
+- Other squeeze dimensions applied only when needed, each as separate labeled steps: KV cache type, context length, ubatch, CPU expert offload (the alternative to cutting bits), device order/split.
+
+## 10.7 Showing "where squeezing further downgraded" (the knee)
+Two different knees to detect and display:
+1. **Quality knee:** quality retention vs size removed (x = GiB on GPU or effective bpw; y = KLD, probe composite, or lm-eval subset). Detect with the **Kneedle algorithm** / maximum curvature on a smoothed monotone fit, plus a plain rule: marginal damage per GiB (ΔKLD/GiB) exceeds ~3x its early-ladder average. Draw confidence bands so noise is not mistaken for a knee.
+2. **Speed cliff:** tokens/s vs GPU-resident fraction. Speed typically jumps when the last overflow tensors fit on the GPUs (your result: 20.5 -> 25.7 tg and 121 -> 191 pp when CPU-mapped fell from 4.6 GiB to ~0.2 GiB).
+Report them together: **"Best trade-off = the smallest cut that gets past the speed cliff while staying left of the quality knee."** If the fit requires crossing the quality knee, say so and show the cost, and list alternatives (shorter context, offload experts, smaller model, add a card).
+
+Charts for the morning report:
+- Main chart: quality (left axis) and tokens/s (right axis) vs GiB on GPU, with the knee marked, a vertical "fully on GPU" line, the unmodified reference point, and the recommended point.
+- **Damage attribution:** for each ladder step, stacked bars of ΔKLD by tensor class / layer range (answers "what did that cut cost us and where?").
+- Speed-vs-quality scatter (Pareto front) with point details: size, CPU bytes, per-GPU memory, context.
+- Probe heat map: families x steps, so users see *which abilities* fade first (e.g. memorization and long-context before basic formatting).
+- Needle grid per step, and the context-headroom bar.
+
+## 10.8 Morning report (single self-contained HTML/PDF + JSON)
+1. **Verdict** in plain words: recommended recipe, expected speed, quality vs unmodified, context available, confidence, run cleanliness.
+2. **Copy-paste launch command** and the GGUF path; export presets for llama-server (and optionally LM Studio/Ollama-style configs).
+3. The charts above, the step table, and the "what I would try next" list (e.g. add 1.4 GiB headroom -> +X quality; move display off GPU0).
+4. **Failures and anomalies** (OOMs, retries, throttling, noisy-run flags).
+5. **Reproducibility block:** model + candidate hashes, runtime build, driver, suite version/seeds, hardware profile, full commands, raw logs and data.
+6. Optional local notification when finished (no cloud needed).
+
+## 10.9 Practical issues to design for
+- **The unmodified model may not run well, or at all.** If it only runs hybrid (like your baseline) that is fine and labeled. If it cannot be run even with CPU offload (RAM too small), use the highest-quality variant that does run as the reference and flag the reference as "approximate". Generating reference logits through CPU offload is slow but only done once.
+- **Quantization from an already-quantized source** limits the achievable reference; surface a source-quality warning and offer to fetch a higher-precision source.
+- **Reasoning models** burn tokens: fixed output caps cause false failures (your 1024-cap code task). Treat truncation as inconclusive, cap by total time, and report reasoning tokens.
+- **Determinism:** greedy decoding on GPUs can still flip with different splits (your candidate scored 4/5 vs 5/5 on the same weights). Use many items, paired statistics, and repeated runs rather than trusting small differences.
+- **Fairness across steps:** fixed ubatch/context/KV where comparing weights; change runtime knobs only as separately labeled steps (matches the roadmap rule).
+- **Versioned suite:** `cleaverbench` version, generator seeds, task lists, and scoring code are pinned and stored in each run so results from different users are comparable and fit cards (section 3.2) can carry them.
+
+## 10.10 Implementation order for this section
+1. Probe generators + scorers + sandboxed code executor (pure Python, unit-tested, no GPU needed).
+2. KLD pipeline wrapper (reference logits, per-step scoring) and the speed battery (depth sweep, TTFT, ITL, sustained).
+3. Run-record fields for per-step metrics; knee detector (Kneedle) with unit tests on synthetic curves.
+4. Squeeze-loop orchestrator with checkpoints, watchdogs, and the time-budget planner.
+5. Report generator (static HTML with embedded charts) driven only by saved run records, so it can also be regenerated from old runs.
+6. Validate on your Inkling data: you already have source / IQ3_S points; add 3-5 more recipes to draw the first real curve and see whether a knee is detectable with this suite.
+
+---
+
+# 11. Review of GROK_ideas.md and merged backlog (added v6)
+
+Checked against the repo (cloned 2026-12-05, HEAD `57eb8e1` "add external AI project review notes"). The `QFileDialog` import bug from section 6 is still present in `main_window.py` (used at two call sites, never imported).
+
+## 11.1 What GROK_ideas.md gets right (adopt as-is)
+- Framing and doctrine (sections 8, 18, 20): home-lab users, "smallest reduction that works", never one "% capability" number, estimates and measurements visually distinct, deterministic explainable planner.
+- Metrics list (section 17), "complete catalog of compaction methods" (section 14) and "what does *not* shrink footprint" (14E). Useful as the planner's knob inventory and the UI help text.
+- GUI recommendations (section 19): run-record JSON as the single source of truth, stable candidate IDs, provenance one click away, fully-GPU / near-GPU / hybrid as distinct categories (shape *and* color), empty states, a "don't build yet" list, and a build order that starts with a read-only Results page fed by hand-made records. This matches my section 4 and 10.10; do it.
+- "Slightly larger" defined as **10-40% over the measured budget** (section 12). Use it as the default tier-B window (equivalent to needing ~9-29% reduction); my earlier "up to 1.5x" is too generous for quality.
+- Context-tiered profiles (16.2): same weights, two locked profiles (short context all-GPU vs long context hybrid). Good product feature; fits the fit-card idea.
+- Display-aware placement/margin (16.5), steady-state vs early speed measurement (16.6).
+
+## 11.2 Corrections and risks in the Grok notes (fix before they steer work)
+1. **The 4/5 vs 5/5 result is repeated as a headline** (section 1). It is within noise and tied to the 1024-token cap (see section 1.1 above). Do not build the "quality floor" UI around a 5-item pass count.
+2. **"Near-zero CPU-mapped weights" goal (2D) is mis-specified.** The 189.79 MiB CPU-mapped buffer is exactly `token_embd.weight` at IQ3_S (see the quantize log), which llama.cpp keeps on the CPU by design. It is not a leftover to force onto the GPU, and your README already shows it does not move with fit margin. Redefine the metric as **"repeating-layer / compute weights on GPU = 100%"** and report embedding separately.
+3. **"Prune loop blocks" (sections 5, 14B) misunderstands the loop.** Blocks 6-17 are stored once and executed three times (`loop.count = 3`). Removing a "loop" saves *compute*, not VRAM; the weights are shared. The real knobs are (a) pruning stored layers (risky) and (b) lowering the loop **count** at inference, which speeds decode but changes behavior [verify whether the runtime allows overriding `loop.count`, e.g. via a KV override]. Track "loop count" as a separate compute/quality axis, not a memory lever.
+4. **Per-expert hot/cold placement (14D, 16.1, 11) is not currently possible in llama.cpp.** Experts are stacked inside single 3D tensors (`ffn_gate_up_exps` is `[2304, 2304, 128]`), so placement granularity is per tensor/layer (`--n-cpu-moe`, `-ot` regex), not per expert. Per-expert placement needs runtime changes and routing statistics. Keep it as research, not v1.
+5. **"Default to the lowest common architecture / compatibility mode" (sections 10, 13) is not how CUDA builds work.** One fat binary contains kernels for every listed arch (your `ARCHS = 500,610`), and each GPU runs its own arch's kernels. The real requirement is *every selected GPU's arch is in the build*; there is no single lowest-common kernel set to select. Replace with: arch-coverage check, plus per-device "kernel path" warnings (e.g. tensor-core MMA path only on Turing+, other cards use the dp4a/MMQ path).
+6. **Tensor-core effect is overstated for decode.** Decode is bandwidth/latency-bound; tensor cores mainly help **prompt processing** and some FP16/BF16 paths. So "bias layers toward the tensor-core card" should be driven by measured per-card pp *and* tg, not by the flag (my section 8.3 rule: fill fastest-by-bandwidth for tg, balance by stage time for pp).
+7. **Pair description:** the 1070 and 1070 Ti have the **same** memory bandwidth (~256 GB/s, 256-bit GDDR5); the Ti differs mainly in CUDA cores/clocks. It is still worth microbenchmarking rather than assuming "Ti is faster" for decode.
+8. **Goal E (reproduce the Pascal state-co-location patch) is probably moot for this build.** The issue's pathology was ~265 scheduler graph splits; your logs show **7 splits for the IQ3_S candidate and 31-36 for the offload baseline**, with `USE_GRAPHS = 1` and CUDA graphs being reused. Downgrade E to "check upstream status once; skip unless the graph split count regresses".
+9. **Vocabulary/embedding trimming (14B)** saves almost nothing on VRAM here (embedding is on the CPU; the output head is ~0.36 GiB). Drop from the list; keep modality stripping.
+10. **"Shared vocabulary tricks across models" (16.7)** is irrelevant to this product. Drop.
+11. **Quant ladder constraint is missing.** K-quants, IQ3_S and IQ4_XS need row sizes divisible by 256; Inkling's `ffn_down_exps` has 1152 columns, which forced the IQ4_NL fallback. Legacy 32-block types and IQ4_NL are valid for 1152. The ladder generator must check **per-tensor type compatibility** and show "this tensor can only use types X, Y" in the plan; it caps how low some tensors can go.
+12. **"Highest-precision source" may not exist.** This model's experts ship as native NVFP4. A BF16 original may only be a dequantized version of that, so the true reference for "unmodified" can be the official release, not BF16. Record the *source type per tensor class*, and measure damage relative to the official release.
+13. **Charting dependency (19.5.1):** the project depends on `PySide6-Essentials`; Qt Charts lives in the Addons package [verify], which is heavy and pulls more than you want. Options: (a) small custom `QPainter` chart widgets (scatter, line with bands, stacked bars) that match the metallic theme and add no dependency (my recommendation: three chart types are easy), (b) `pyqtgraph`, (c) matplotlib. Avoid WebEngine. For the morning report, generate **static SVG/HTML with the standard library** so reports work without the GUI installed.
+14. **Dual y-axis (19.2)** (speed and quality on one plot) tends to mislead. Prefer two stacked panels sharing the X axis (quality on top, speed below) with the knee and "fully on GPU" line drawn across both.
+15. **X-axis definition (19.5.4):** choose **GiB of weights resident on GPU** as the default (with effective bpw as a secondary scale). File size goes in point details, because it does not reflect what actually sits on the cards.
+16. **Duplicate documentation is drifting.** `CLAUDE_ideas.md` and `GROK_ideas.md` repeat each other and the README/ROADMAP/PLAYBOOK, and Grok's section 1 restates experiment numbers that will go stale. Link to `experiments/*/README.md` for numbers instead of copying them.
+
+## 11.3 What Grok's notes do not cover (my sections fill these)
+- Any **sensitivity/damage attribution** (which tensor class or layer range hurt quality) and a **knee detector**; the "lobotomy point" is requested but there is no method to find it (my 2.3, 10.6, 10.7).
+- A **benchmark battery beyond a 5-prompt check**: KLD vs source, generated verifiable probes, long-context needles, speed at depth, correct-answers-per-minute (my 10.2-10.5).
+- **Header-only fit estimator**, tensor-splice cache, and the explicit knapsack/partition formulation (my 2.1-2.4, 9.3).
+- **Overnight time-budgeted orchestration** (coarse-to-fine, anytime report, watchdogs, disk/thermal guards) (my 10.1).
+- **N = 3-4 GPU** scaling, cost-per-GiB advisor, what-if upgrades, cheap-card table (my 8, 9).
+- Hidden-reasoning token problem in the quality runner.
+
+## 11.4 Triage table for ideas in both files
+| Idea | Verdict | Why / when |
+|---|---|---|
+| Better source + imatrix + mixed precision | Accept, P0 | biggest quality lever, no size cost |
+| GPU-order and split-ratio sweep | Accept, P2 | cheap (a few runs), unlikely to be big; keep as a step in the planner |
+| KV quant + context ladder | Accept, P1 | directly trades with weight bits; feeds the context slider |
+| Reproduce Pascal PR #33198 | Defer | graph splits already low in your build |
+| lm-eval subset | Accept, P2 (finalists) | after KLD + generated probes |
+| Expert pruning / per-expert placement | Research | not supported by runtime granularity |
+| Loop-count reduction | Research | compute knob, quality risk, runtime support unknown |
+| Structured layer pruning, distillation | Later | outside v1; separate experiment type |
+| Vocab trimming, shared-vocab tricks | Reject | negligible VRAM benefit here |
+| Fit-recipe database / fit cards | Accept, P2 | after estimator + 2 rigs of real data |
+| Mixed-generation GPU support | Accept, P1 | arch-coverage check + per-card kernel warnings, not "compat mode" |
+| Display-aware margins | Accept, P1 | measured idle VRAM per card |
+| Custom CUDA/runtime patches | Defer | only as labeled experimental builds |
+
+## 11.5 Merged top priorities (single ordered list; replaces the scattered action lists)
+1. Fix the `QFileDialog` import; add pytest + ruff.
+2. Run-record schema + parsers for server logs, llama-bench JSON, quantize logs, GPU CSV, with the existing Inkling runs as fixtures.
+3. Read-only Results page: two stacked panels (quality, speed) vs GiB-on-GPU, per-GPU memory stacked bars, table with linked highlighting; empty state; estimate vs measured styling.
+4. Fix the quality runner (thinking truly off, token accounting, auto-scoring, inconclusive-on-truncation) and add KLD vs the reference.
+5. Header-only GGUF reader + per-tensor type compatibility + size estimator validated against the four known loads.
+6. Better-source/imatrix/mixed-precision recipes for Inkling; build 4-6 points to draw the first real curve and test knee detection.
+7. Hardware advisor (arch coverage, link width, display tax, bandwidth microbenchmark) and GPU spec table.
+8. Squeeze-loop orchestrator with time budget and morning report; then N-way partition planner and what-if/rig builder.
+9. Fit cards and catalog/tier prediction once there is data from two real rigs (2x1070 now, 3060 + 8 GB RTX later).
+10. Consolidate docs: keep README/ROADMAP/PLAYBOOK as the canonical docs; fold accepted items from both idea files into them with status labels; archive the rest under `docs/ideas/`.
