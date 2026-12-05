@@ -136,3 +136,9 @@ Run a matched order test on the original and the IQ3_S candidate:
 4. Compare the results as a device-order effect only if all other settings and system load stayed comparable. If load differs materially, mark the run noisy and repeat.
 
 For longer future campaigns, the GUI should run a preflight that reports GPU memory/processes, CPU load, system RAM/swap, and temperatures. It can recommend a reboot or closing unnecessary applications, but should let the user proceed and mark a noisy run rather than stopping other processes. Save each completed run, heartbeat, and log so a paused or overnight campaign can resume.
+
+### Optional model-as-advisor experiment
+
+The advisor can be part of the search benchmark. In a self-guidance condition, use the candidate model itself to advise its next iteration; optionally compare a separate advisor model. After each candidate's fixed quality, speed, and memory run completes, unload it and provide the advisor with the same hardware profile and accumulated run records. Have it return a structured next-candidate proposal (quantization, split, context/KV settings) from the supported search space. Validate the proposal in the deterministic runner, create weight variants from the pinned source, then load and benchmark the candidate without the advisor active.
+
+Measure advisor performance separately from the candidate model: number of valid/rejected proposals, candidate trials and elapsed advisor time to reach the fixed quality/fit/speed target, and best result under a fixed trial budget. Compare repeated advisor-guided searches against a deterministic-search control with the same available configurations. The advisor must not set the scoring rules, change task prompts, or declare its own suggestion successful; the fixed external checks and measured runs decide that.

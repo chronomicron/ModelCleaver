@@ -27,18 +27,21 @@ Before long campaigns, offer a quiet-system preflight: recommend rebooting or cl
 
 ### Deterministic planner outline
 
-The eventual optimizer should be a state machine, not an AI-generated recommendation. Version the rules and record their inputs and transitions so a campaign can be replayed:
+The campaign runner should be a deterministic, versioned state machine. An optional model advisor may propose experiments, but the runner validates and executes proposals, and the benchmark—not the advisor—scores outcomes. Record the state transitions and inputs so a campaign can be replayed:
 
 1. **Inventory/preflight:** snapshot devices, runtime capabilities, free memory, context/KV options, and background load.
 2. **Baseline:** run the selected original model with the agreed workload and quality checks.
 3. **Generate candidates:** enumerate compatible quantization formats and runtime-only placement/context/cache settings separately; derive every weight variant from the pinned original.
 4. **Screen:** reject unsupported formats and configurations that violate measured per-device budgets; run the short fixed benchmark on remaining candidates.
 5. **Evaluate finalists:** run broader quality checks and repeated speed/memory measurements for candidates near the quality floor or fit boundary.
-6. **Choose/stop:** present the Pareto frontier and marginal gains. Stop when no candidate improves the user-selected objective enough, quality falls below the configured floor, or the compatible search space is exhausted.
+6. **Advisor proposal (optional):** after a candidate has been benchmarked and unloaded, provide the advisor the hardware profile and accumulated results. In a self-guidance trial, use that candidate as the advisor; separate-advisor models may be tested as another condition. Accept only structured proposals drawn from the compatible candidate space; record refusals/invalid proposals. The advisor is inactive during inference measurements.
+7. **Choose/stop:** present the Pareto frontier and marginal gains. Stop when no candidate improves the user-selected objective enough, quality falls below the configured floor, or the compatible search space is exhausted.
 
 Use deterministic tie-breakers and never silently invent an objective. The user can choose, for example, maximize generation speed while retaining at least a selected quality score, or minimize CPU-executed layers while remaining within a speed tolerance. Show the rule, measured inputs, and rejected alternatives behind each recommendation. A sample recommendation should identify quantization and split settings, context/KV settings, artifact size, per-GPU peaks, quality delta, speed delta, and CPU weight placement. Distinguish weights stored in host memory but fetched by GPU from layers actually executed on CPU; “14% CPU share” is too ambiguous unless the metric is defined.
 
 Measure diminishing returns from successive candidates (such as quality-score change per GiB saved or tokens/sec gained per additional quality point lost), but retain the underlying dimensions and task-level results. The graph should show the measured frontier and the chosen point, rather than implying one universal best model.
+
+When testing model-guided optimization, treat the advisor's search efficiency as a separate benchmark: under the same initial profile and candidate/time budget, record valid proposals, rejected proposals, completed candidate trials, advisor latency, and trials/time to first meet the target. Compare with the deterministic-search control. Do not credit the advisor for a lucky result from a different candidate set, and repeat stochastic advisor campaigns. The candidate's inference quality and speed are still measured only after the advisor is unloaded.
 
 ### Test suite and graph contract
 
