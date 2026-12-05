@@ -40,6 +40,14 @@ Use deterministic tie-breakers and never silently invent an objective. The user 
 
 Measure diminishing returns from successive candidates (such as quality-score change per GiB saved or tokens/sec gained per additional quality point lost), but retain the underlying dimensions and task-level results. The graph should show the measured frontier and the chosen point, rather than implying one universal best model.
 
+### Test suite and graph contract
+
+For each pass, preserve an unchanged-model baseline and evaluate candidates with the same prompt set, context, chat template, generation cap, sampling settings, and runtime whenever the comparison allows it. Use the small fixed local suite for fast screening, a pinned `lm-evaluation-harness` subset for broader task quality on finalists, and `llama-bench` for repeated prompt-processing (`pp`) and generation (`tg`) speed. An API server campaign may add AIPerf's TTFT, ITL, request latency, and throughput metrics. Keep the benchmark configuration and versions in the run record. The harness supports task-specific metrics and reproducible task configurations; `llama-bench` exposes repeated pp/tg runs; AIPerf documents client timing metrics. See [lm-evaluation-harness task guide](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/task_guide.md), [llama-bench README](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md), and [AIPerf metrics reference](https://github.com/ai-dynamo/aiperf/blob/main/docs/metrics-reference.md).
+
+Do not call task accuracy “general correctness.” Keep the individual task scores and a named aggregate, if one is used. Include each candidate as a measured point after a complete run; distinguish incomplete, OOM, and estimated-only candidates. The chart's axes and point metadata should make it possible to inspect quality vs generation speed, or switch to quality vs artifact size / GPU-resident weights / device peak memory. Placement category, context, and KV type must be visible in point details. A companion stacked view should show per-device weights, KV, compute, and other memory, with host-mapped weights and CPU-executed layers shown separately. This lets users see how successive quantization and placement passes move the model toward the GPUs while quality and speed change.
+
+The graph should support objective-specific extrema rather than a single “maximum”: maximize speed subject to a user-set quality floor and context, minimize artifact size subject to quality and speed floors, or maximize GPU residency without crossing those floors. A knee or diminishing-return marker is informative but not itself a recommendation; the state machine selects the candidate that satisfies the chosen constraints and records the rule and evidence.
+
 ## Methods that change runtime memory or placement
 
 | Method | What it can change | Main tradeoff or compatibility check | First useful measurement |

@@ -32,6 +32,8 @@ The GUI's core purpose is this repeatable optimization loop: capture the current
 
 For repeatable comparisons, use a pinned short task suite for candidate screening and a standardized suite for finalists. `lm-evaluation-harness` is the initial quality-evaluation candidate; `llama-bench` is the initial local prompt-processing/generation speed tool. An API-level tool such as AIPerf can later add time-to-first-token and inter-token latency. See [RELATED_WORK.md](RELATED_WORK.md) for references and limits.
 
+The Results view should show an iterative trade-off curve, not only a before/after pair. Plot every measured pass, with the untouched baseline clearly marked. The primary view compares task quality with generation speed; let users switch axes to prompt-processing speed, artifact size, GPU-resident weight bytes, or measured per-device memory. Use marker color/shape for full-GPU, near-GPU, hybrid, and failed runs, and show the selected pass's per-GPU weights/KV/compute plus host-mapped and CPU-executed amounts in linked detail panels. Keep task-level scores visible so an aggregate cannot hide a regression. Highlight the measured Pareto frontier and knee, then answer a stated goal such as “fastest candidate above this quality floor” or “smallest artifact above these quality and speed floors.” All points must link to their exact run record and provenance; estimates must look different from measurements.
+
 ## Initial test hardware
 
 A user-supplied `nvidia-smi` snapshot on Dec 3, 2026 confirms the two recorded GPUs. The sample was taken while the Unsloth `llama-server` process was running:
