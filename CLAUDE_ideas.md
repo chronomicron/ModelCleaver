@@ -441,3 +441,67 @@ Checked against the repo (cloned 2026-12-05, HEAD `57eb8e1` "add external AI pro
 8. Squeeze-loop orchestrator with time budget and morning report; then N-way partition planner and what-if/rig builder.
 9. Fit cards and catalog/tier prediction once there is data from two real rigs (2x1070 now, 3060 + 8 GB RTX later).
 10. Consolidate docs: keep README/ROADMAP/PLAYBOOK as the canonical docs; fold accepted items from both idea files into them with status labels; archive the rest under `docs/ideas/`.
+
+---
+
+# 12. Model fitness testing: how to assign metrics (added v7)
+
+Companion prototype: `cleaverbench.py` (stdlib only, ~300 lines). It has seeded generators with locally computed ground truth, code-based scorers, a multi-turn and a tool-use agent loop, a paired-bootstrap comparison against a reference run, and a mock-model demo that needs no GPU. Run `python3 cleaverbench.py demo`. Against a live server: `run --url http://127.0.0.1:19001/v1/chat/completions --out ref.json`, then `compare ref.json cand.json`.
+
+## 12.1 Fitness is a profile, not a number
+Report one **Fitness Card** per step with separate axes, each expressed as *retention vs the unmodified reference* with a confidence interval:
+
+| Axis | What it answers | Source |
+|---|---|---|
+| Fidelity | does the output distribution still match the reference? | KLD, top-1 agreement, perplexity ratio vs reference logits |
+| Recall | rare-fact memory (first thing to fade under quantization) | digits of pi / e / sqrt 2, graded by correct-prefix length |
+| Arithmetic and multi-step math | exact computation, error compounding | arithmetic ladder (2-12 digits), chained word problems (2-8 steps) |
+| State tracking | following variable bindings over many lines | generated `v2 = v1 + 4 ...` programs |
+| Format and instructions | JSON/exact-format compliance | schema-checked output, fields scored individually |
+| Code | does the code actually run and pass hidden tests | executed against generated test cases |
+| Long context | retrieval at depth and length | needle with distractor needle at 1K to rig-max tokens |
+| Multi-turn memory | remembers facts across N distractor turns | dialog probe |
+| Tool use / multi-step agent | picks tools, uses results, stops at the right time | text protocol `CALL tool {json}` / `FINAL:`; mock environment with prices and a calculator |
+| Reliability | loops, empty output, truncation | repeated 4-gram ratio on a free-form generation, truncation count |
+| Speed | pp/tg at depths, TTFT, jitter, sustained | llama-bench plus per-item server timings |
+| Efficiency | accuracy per unit time | correct points per minute, tokens per correct point |
+
+Aggregates, always shown with the components: **weakest-link** (the minimum axis retention; a lobotomy usually collapses one axis) and a **weighted geometric mean** (penalizes collapse; weights come from use-case presets: chat, coding, agents, RAG/long context). Never present a single "x% of the model" number without the axes beside it.
+
+## 12.2 Multi-step and agentic metrics (the part tokens/s cannot see)
+- **Horizon curve:** success rate vs number of steps (chain length 2, 4, 6, 8 ...; vars 3, 6, 10; agent lookups 2-4). Report the **step at which success falls below 80% (break level)** and the **half-life (steps to 50%)**. Quantization often shows up as a shortened horizon before single-step accuracy moves.
+- **Error compounding:** compare observed success at k steps with the product of single-step success; a bigger gap means the model loses state, not just precision.
+- **Tool-loop quality:** final-answer correctness, steps used versus the minimum, malformed-call rate, recovery after an error observation.
+- **Context-conditioned multi-turn:** recall after N distractor turns and after N thousand tokens, since KV-cache quantization and sliding-window layers show up here.
+- **Same-answer stability:** paraphrase each question 3 ways; fraction of identical answers. Cheap robustness signal (add to generators).
+
+## 12.3 Making small differences detectable (the 4/5 vs 5/5 lesson)
+1. **Graded scores** wherever possible (prefix length, fraction of JSON fields, fraction of unit tests) carry more information per item than pass/fail.
+2. **Paired comparison on the same items** against the reference (bootstrap CI on per-item differences). In the prototype's demo with 8 items per level, damage that costs about 10% of items stays inside the CI, while about 25-30% loss is flagged as a real drop on most axes. Plan N accordingly: roughly 100 paired items per axis resolves ~8-point drops, ~300 resolves ~5.
+3. **Noise floor run:** run the reference twice (different seed, ubatch, or fit margin) and treat any step difference below that run-to-run spread as "no detectable change". This is what would have caught the candidate scoring 4/5 and 5/5 on identical weights.
+4. **Auto-calibrated difficulty:** run the reference first, then place the level ladder so the reference scores ~60-90% on most families. A tiny model saturates at 0 and a big one at 100 if difficulty is fixed; calibrated ladders keep every model in the sensitive range. Store the calibration in the run record.
+5. **Truncation is inconclusive, not failure.** Count it separately, and make the token cap a function of reasoning mode (thinking on/off is a recorded variable).
+6. **Reference log-probability** of the known answer (via the server's logprobs, [verify field names]) as an extra continuous score on the same items.
+
+## 12.4 Speed measured alongside accuracy
+Per item record: completion tokens, wall seconds, calls, and the server's own `timings` (`predicted_per_second`, `prompt_per_second`) when present. That yields, for free, **speed per task type** (a long-context item shows pp cost, an arithmetic item shows pure decode), jitter from the spread across items, and the efficiency metrics: `points_per_min`, `tokens_per_point`, and truncation count (already in `speed_summary`). Add the dedicated battery from section 10.4 (depth sweep, TTFT, p95 inter-token latency, sustained run, GPU temps/clocks) as separate fields; do not mix them into the accuracy items.
+
+## 12.5 Tiered use inside the squeeze loop (ties to section 10)
+- **T1 (every step, ~5-10 min):** 100-200 generated items across all families at the calibrated levels, KLD on a small corpus, speed battery short form.
+- **T2 (steps near the knee and finalists):** 300+ items, larger KLD corpus, the needle grid to the rig's maximum context, repeated runs for the noise floor, sampled lm-eval tasks.
+- A step is marked a **"real drop"** on an axis only when the paired CI excludes zero **and** the drop exceeds the noise floor. The knee detector (10.7) runs on retention curves per axis and on the weakest-link curve, and the report names the first axis to break ("recall and horizon fade first, format stays intact").
+
+## 12.6 What the prototype validated, and what it cannot
+Validated with mock models (no GPU needed): ground-truth math is exact (pi, e, sqrt 2 digits verified), the oracle scores 1.0 on all 192 items, scoring and the code/agent/multi-turn loops execute, degraded models score monotonically lower, the paired CI flags real drops and leaves small ones as noise.
+Not validated: behavior on a real model. The mock cannot imitate degeneration loops (that axis is flat in the demo), real corruption patterns, or real reasoning-token overhead; the HTTP client path is untested against your server. First real test: run it against the Inkling baseline and the IQ3_S candidate, then check whether any axis separates them beyond the noise floor.
+Known gaps to fix next: code probes use only a subprocess timeout (needs a real sandbox), native function-calling is not tested (only a text protocol), thinking-mode control is not wired in, difficulty auto-calibration and paraphrase stability are specified but not implemented, and the level ranges (needle up to 3K tokens, digits up to 100) should be extended once real speed is known.
+
+## 12.7 Standard benchmarks to layer on top (finalists only)
+`lm-evaluation-harness` multiple-choice tasks (MMLU/ARC/HellaSwag subsets, log-likelihood scoring), IFEval (verifiable instruction constraints), HumanEval/MBPP for code, RULER-style long-context tasks. Use them as an *external anchor* so users can compare with published numbers, but let the generated probes and KLD drive step-to-step decisions because they are cheaper, uncontaminated, and calibrated to the model being squeezed.
+
+## 12.8 Next steps for this section
+1. Run `cleaverbench.py run` on Inkling baseline (thinking off) and the IQ3_S candidate; run the reference twice for a noise floor; see which axes separate.
+2. Add `compare` output to the run record schema (per-axis retention, CI, noise floor, break levels).
+3. Implement auto-calibration, paraphrase stability, a logprob scorer, and a containerized code executor.
+4. Add KLD via `llama-perplexity` and put both on the Fitness Card.
+5. Feed per-axis retention curves into the knee detector and the morning report heat map.
