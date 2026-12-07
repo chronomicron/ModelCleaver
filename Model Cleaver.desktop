@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Model Cleaver
+Comment=Launch the Model Cleaver local model optimization GUI
+Exec=/home/omoikane/workspace/ModelCleaver/.venv/bin/model-cleaver
+TryExec=/home/omoikane/workspace/ModelCleaver/.venv/bin/model-cleaver
+Path=/home/omoikane/workspace/ModelCleaver
+Icon=/home/omoikane/workspace/ModelCleaver/src/model_cleaver/assets/model-cleaver-icon.png
+Terminal=false
+StartupNotify=true
+Categories=Development;Utility;

@@ -1,0 +1,536 @@
+"""Native controls for local AI applications and inference services."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from model_cleaver.profile import AppProfile
+
+
+SERVICE_CATALOG = (
+    {
+        "id": "ollama",
+        "name": "Ollama",
+        "description": "Local model API used by Cline and other clients.",
+        "default_path": "/usr/local/bin/ollama",
+        "path_kind": "file",
+        "kind": "systemd",
+        "unit": "ollama",
+        "url": "http://127.0.0.1:11434/api/tags",
+    },
+    {
+        "id": "comfyui",
+        "name": "ComfyUI",
+        "description": "Image and media generation workflow server.",
+        "default_path": str(Path.home() / "AIML" / "ComfyUI"),
+        "path_kind": "directory",
+        "kind": "process",
+        "url": "http://127.0.0.1:8188/system_stats",
+    },
+    {
+        "id": "bonsai",
+        "name": "Bonsai / llama.cpp",
+        "description": "The llama.cpp server profile used by the local AI launcher.",
+        "default_path": str(Path.home() / "AIML" / "Bonsai-demo"),
+        "path_kind": "directory",
+        "kind": "process",
+        "url": "http://127.0.0.1:8081/health",
+    },
+    {
+        "id": "hermes",
+        "name": "Hermes Agent",
+        "description": "Interactive Hermes client using its saved provider and model settings.",
+        "default_path": str(Path.home() / ".local" / "bin" / "hermes"),
+        "path_kind": "file",
+        "kind": "terminal",
+    },
+    {
+        "id": "openclaw",
+        "name": "OpenClaw Gateway",
+        "description": "User systemd service managed by the local launcher.",
+        "default_path": str(Path.home() / ".local" / "bin" / "openclaw"),
+        "path_kind": "file",
+        "kind": "user-systemd",
+        "unit": "openclaw-gateway.service",
+    },
+    {
+        "id": "openwebui",
+        "name": "Open WebUI",
+        "description": "Docker container named open-webui; optional companion for Ollama.",
+        "default_path": "/usr/bin/docker",
+        "path_kind": "file",
+        "kind": "docker",
+        "container": "open-webui",
+        "url": "http://127.0.0.1:8080/",
+    },
+    {
+        "id": "a1111",
+        "name": "Stable Diffusion WebUI (A1111)",
+        "description": "Optional install. Browse to its folder if you want Model Cleaver to manage it.",
+        "default_path": str(Path.home() / "AIML" / "stable-diffusion-webui"),
+        "path_kind": "directory",
+        "kind": "process",
+        "url": "http://127.0.0.1:7860/",
+    },
+)
+
+
+class ServicesPage(QWidget):
+    """Discover/configure local AI services and start or stop them explicitly."""
+
+    profile_save_requested = Signal()
+
+    def __init__(self, profile: AppProfile, log_message=None) -> None:
+        super().__init__()
+        self.profile = profile
+        self._log_message = log_message
+        self.service_paths = dict(profile.service_paths)
+        for spec in SERVICE_CATALOG:
+            self.service_paths.setdefault(spec["id"], self._detected_default_path(spec))
+        self.profile.service_paths = dict(self.service_paths)
+        self._processes: dict[str, QProcess] = {}
+        self._path_edits: dict[str, QLineEdit] = {}
+        self._status_labels: dict[str, QLabel] = {}
+        self._status_lights: dict[str, QLabel] = {}
+        self._action_buttons: dict[str, tuple[QPushButton, QPushButton]] = {}
+
+        outer = QVBoxLayout(self)
+        intro = QLabel(
+            "Control local AI software here. Paths are saved in your Model Cleaver profile. "
+            "Starting a service checks whether it is already available first."
+        )
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        toolbar = QHBoxLayout()
+        refresh = QPushButton("Refresh service status")
+        refresh.clicked.connect(self.refresh_status)
+        toolbar.addWidget(refresh)
+        stop_all = QPushButton("Stop managed services…")
+        stop_all.clicked.connect(self.stop_all_services)
+        toolbar.addWidget(stop_all)
+        toolbar.addStretch(1)
+        outer.addLayout(toolbar)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setContentsMargins(3, 3, 3, 3)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        for index, spec in enumerate(SERVICE_CATALOG):
+            grid.addWidget(self._make_card(spec), index // 2, index % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setRowStretch((len(SERVICE_CATALOG) + 1) // 2, 1)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        self.refresh_status()
+
+    def _path_for(self, service_id: str) -> str:
+        spec = self._spec(service_id)
+        return self.service_paths.get(service_id, spec["default_path"])
+
+    @staticmethod
+    def _spec(service_id: str) -> dict:
+        return next(item for item in SERVICE_CATALOG if item["id"] == service_id)
+
+    @staticmethod
+    def _detected_default_path(spec: dict) -> str:
+        command_names = {"ollama": "ollama", "hermes": "hermes", "openclaw": "openclaw", "openwebui": "docker"}
+        command = command_names.get(spec["id"])
+        return shutil.which(command) if command and shutil.which(command) else spec["default_path"]
+
+    def _make_card(self, spec: dict) -> QWidget:
+        card = QFrame()
+        card.setObjectName("workflowCard")
+        layout = QVBoxLayout(card)
+        heading = QHBoxLayout()
+        name = QLabel(spec["name"])
+        name.setObjectName("workflowCardTitle")
+        light = QLabel("●")
+        light.setObjectName("serviceStatusLight")
+        light.setToolTip("Service status indicator")
+        self._status_lights[spec["id"]] = light
+        status = QLabel("Checking…")
+        status.setWordWrap(True)
+        self._status_labels[spec["id"]] = status
+        heading.addWidget(name, 1)
+        heading.addWidget(light)
+        heading.addWidget(status)
+        layout.addLayout(heading)
+
+        description = QLabel(spec["description"])
+        description.setObjectName("workflowCardText")
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        path_row = QHBoxLayout()
+        edit = QLineEdit(self._path_for(spec["id"]))
+        edit.setToolTip("Saved service executable or installation folder")
+        edit.editingFinished.connect(
+            lambda sid=spec["id"], field=edit: self._save_path(sid, field.text())
+        )
+        self._path_edits[spec["id"]] = edit
+        path_row.addWidget(edit, 1)
+        browse = QPushButton("Browse…")
+        browse.setObjectName("smallAction")
+        browse.clicked.connect(lambda _checked=False, sid=spec["id"]: self.browse_path(sid))
+        path_row.addWidget(browse)
+        layout.addLayout(path_row)
+
+        actions = QHBoxLayout()
+        start = QPushButton("▶  Start / ensure running")
+        start.setObjectName("startButton")
+        start.clicked.connect(lambda _checked=False, sid=spec["id"]: self.start_service(sid))
+        stop = QPushButton("■  Stop")
+        stop.clicked.connect(lambda _checked=False, sid=spec["id"]: self.stop_service(sid))
+        actions.addWidget(start)
+        actions.addWidget(stop)
+        self._action_buttons[spec["id"]] = (start, stop)
+        if spec.get("url"):
+            open_button = QPushButton("Open UI/API")
+            open_button.setObjectName("smallAction")
+            open_button.clicked.connect(
+                lambda _checked=False, url=spec["url"]: QDesktopServices.openUrl(QUrl(url))
+            )
+            actions.addWidget(open_button)
+        layout.addLayout(actions)
+        return card
+
+    def _save_path(self, service_id: str, value: str) -> None:
+        normalized = str(Path(value).expanduser()) if value.strip() else ""
+        self.service_paths[service_id] = normalized
+        self.profile.service_paths = dict(self.service_paths)
+        edit = self._path_edits.get(service_id)
+        if edit and edit.text() != normalized:
+            edit.setText(normalized)
+        self.profile_save_requested.emit()
+        self._log(f"Saved {self._spec(service_id)['name']} path: {normalized or '(empty)'}")
+        self.refresh_status()
+
+    def browse_path(self, service_id: str) -> None:
+        spec = self._spec(service_id)
+        current = self._path_for(service_id)
+        if spec["path_kind"] == "directory":
+            selected = QFileDialog.getExistingDirectory(
+                self, f"Select {spec['name']} folder", current if Path(current).is_dir() else str(Path.home())
+            )
+        else:
+            selected, _ = QFileDialog.getOpenFileName(
+                self, f"Locate {spec['name']} executable", current if Path(current).exists() else str(Path.home())
+            )
+        if selected:
+            self._path_edits[service_id].setText(selected)
+            self._save_path(service_id, selected)
+
+    def apply_profile(self, profile: AppProfile) -> None:
+        self.profile = profile
+        self.service_paths = dict(profile.service_paths)
+        for spec in SERVICE_CATALOG:
+            self.service_paths.setdefault(spec["id"], self._detected_default_path(spec))
+        self.profile.service_paths = dict(self.service_paths)
+        for service_id, edit in self._path_edits.items():
+            edit.setText(self._path_for(service_id))
+        self.refresh_status()
+
+    def _log(self, message: str) -> None:
+        if self._log_message:
+            self._log_message(message)
+
+    def _run_query(self, args: list[str], timeout: float = 2.0) -> tuple[int, str]:
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+            return result.returncode, (result.stdout or result.stderr).strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 127, str(exc)
+
+    @staticmethod
+    def _url_ready(url: str) -> bool:
+        try:
+            with urlopen(url, timeout=0.35) as response:
+                return 200 <= response.status < 500
+        except (OSError, URLError, TimeoutError):
+            return False
+
+    def _service_state(self, spec: dict) -> str:
+        service_id = spec["id"]
+        process = self._processes.get(service_id)
+        if process and process.state() != QProcess.ProcessState.NotRunning:
+            return "Starting / running · Model Cleaver"
+
+        kind = spec["kind"]
+        if kind == "systemd":
+            code, output = self._run_query(["systemctl", "is-active", spec["unit"]])
+            return "Running · system service" if code == 0 and output == "active" else "Stopped · system service"
+        if kind == "user-systemd":
+            code, output = self._run_query(["systemctl", "--user", "is-active", spec["unit"]])
+            return "Running · user service" if code == 0 and output == "active" else "Stopped · user service"
+        if kind == "docker":
+            code, output = self._run_query([self._path_for(service_id), "inspect", "--format", "{{.State.Status}}", spec["container"]])
+            if code == 0 and output == "running":
+                return "Running · Docker"
+            if code == 0 and output:
+                return f"Stopped · Docker ({output})"
+            return "Not found · Docker container"
+        if spec.get("url") and self._url_ready(spec["url"]):
+            return "Running · responding"
+        if self._matching_processes(service_id):
+            return "Running · detected process"
+
+        path = Path(self._path_for(service_id)).expanduser()
+        if kind == "terminal":
+            return "Installed · stopped" if path.is_file() and os.access(path, os.X_OK) else "Not found · configure path"
+        if service_id == "comfyui":
+            ready = path.is_dir() and (path / ".venv" / "bin" / "python").is_file() and (path / "main.py").is_file()
+        elif service_id == "bonsai":
+            ready = path.is_dir() and (path / "scripts" / "start_llama_server.sh").is_file()
+        elif service_id == "a1111":
+            ready = path.is_dir() and (path / "webui.sh").is_file()
+        else:
+            ready = path.exists()
+        return "Installed · stopped" if ready else "Not found · configure path"
+
+    def refresh_status(self) -> None:
+        for spec in SERVICE_CATALOG:
+            status = self._service_state(spec)
+            self._status_labels[spec["id"]].setText(status)
+            if status.startswith("Running"):
+                color = "#58e39a"
+                light_hint = "Running"
+            elif status.startswith("Starting"):
+                color = "#f3b466"
+                light_hint = "Starting"
+            elif status.startswith(("Stopped", "Installed")):
+                color = "#626e72"
+                light_hint = "Stopped"
+            else:
+                color = "#e5a54e"
+                light_hint = "Needs setup or detection"
+            light = self._status_lights[spec["id"]]
+            light.setStyleSheet(f"color: {color}; font-size: 15pt;")
+            light.setToolTip(light_hint)
+            start, stop = self._action_buttons[spec["id"]]
+            start.setEnabled(not status.startswith("Running") and not status.startswith("Starting"))
+            stop.setEnabled(status.startswith("Running") or status.startswith("Starting"))
+
+    def _launch_process(self, service_id: str, program: str, args: list[str], cwd: str, env: dict[str, str] | None = None) -> None:
+        process = QProcess(self)
+        process.setWorkingDirectory(cwd)
+        if env:
+            environment = QProcessEnvironment.systemEnvironment()
+            for key, value in env.items():
+                environment.insert(key, value)
+            process.setProcessEnvironment(environment)
+        process.readyReadStandardOutput.connect(
+            lambda sid=service_id, proc=process: self._read_output(sid, proc, False)
+        )
+        process.readyReadStandardError.connect(
+            lambda sid=service_id, proc=process: self._read_output(sid, proc, True)
+        )
+        process.finished.connect(
+            lambda code, _status, sid=service_id: self._process_finished(sid, code)
+        )
+        process.errorOccurred.connect(
+            lambda error, proc=process, sid=service_id: self._log(
+                f"{self._spec(sid)['name']} process error ({error}): {proc.errorString()}"
+            )
+        )
+        self._processes[service_id] = process
+        self._log(f"Starting {self._spec(service_id)['name']}: {program} {' '.join(args)}")
+        process.start(program, args)
+        self.refresh_status()
+
+    def _read_output(self, service_id: str, process: QProcess, is_error: bool) -> None:
+        data = process.readAllStandardError() if is_error else process.readAllStandardOutput()
+        for line in bytes(data).decode(errors="replace").splitlines():
+            self._log(f"[{self._spec(service_id)['name']}] {line}")
+
+    def _process_finished(self, service_id: str, code: int) -> None:
+        self._log(f"{self._spec(service_id)['name']} process exited with code {code}.")
+        self.refresh_status()
+
+    def start_service(self, service_id: str) -> None:
+        spec = self._spec(service_id)
+        state = self._service_state(spec)
+        if state.startswith("Running") or state.startswith("Starting"):
+            self._log(f"{spec['name']} is already running; reusing the existing service.")
+            return
+        path = Path(self._path_for(service_id)).expanduser()
+        kind = spec["kind"]
+
+        if kind in {"systemd", "user-systemd"}:
+            if kind == "systemd":
+                auth = shutil.which("pkexec")
+                if not auth:
+                    self._log("Cannot start Ollama: pkexec is unavailable for system-service authorization.")
+                    return
+                self._launch_process(service_id, auth, ["systemctl", "start", spec["unit"]], str(Path.home()))
+            else:
+                self._launch_process(service_id, "systemctl", ["--user", "start", spec["unit"]], str(Path.home()))
+            return
+        if kind == "docker":
+            if not path.is_file():
+                self._log(f"Docker executable not found: {path}")
+                return
+            self._launch_process(service_id, str(path), ["start", spec["container"]], str(Path.home()))
+            return
+        if service_id == "comfyui":
+            python = path / ".venv" / "bin" / "python"
+            if not python.is_file() or not (path / "main.py").is_file():
+                self._log(f"ComfyUI is not configured at {path}; use Browse to select its installation folder.")
+                return
+            self._launch_process(service_id, str(python), ["main.py", "--listen", "127.0.0.1", "--port", "8188"], str(path))
+            return
+        if service_id == "bonsai":
+            launcher = path / "scripts" / "start_llama_server.sh"
+            if not launcher.is_file():
+                self._log(f"Bonsai launcher not found at {launcher}; use Browse to select Bonsai-demo.")
+                return
+            env = {
+                "PORT": "8081",
+                "BONSAI_CTX": "65536",
+                "BONSAI_MMPROJ_CPU": "1",
+                "LD_LIBRARY_PATH": "/usr/local/lib/ollama/cuda_v12",
+            }
+            if not os.access(launcher, os.X_OK):
+                self._log(f"Bonsai launcher is not executable: {launcher}")
+                return
+            self._launch_process(service_id, str(launcher), ["--alias", "bonsai2-27b"], str(path), env)
+            return
+        if service_id == "a1111":
+            launcher = path / "webui.sh"
+            if not launcher.is_file():
+                self._log(f"A1111 webui.sh not found under {path}; use Browse to select its installation folder.")
+                return
+            self._launch_process(service_id, "/bin/bash", [str(launcher)], str(path), {"COMMANDLINE_ARGS": "--listen --port 7860"})
+            return
+        if service_id == "hermes":
+            if not path.is_file() or not os.access(path, os.X_OK):
+                self._log(f"Hermes executable not found or not executable: {path}")
+                return
+            terminal = shutil.which("x-terminal-emulator")
+            if not terminal:
+                self._log("No graphical terminal emulator was found for the interactive Hermes client.")
+                return
+            self._launch_process(service_id, terminal, ["-e", str(path)], str(Path.home()))
+            return
+
+    def stop_service(self, service_id: str) -> None:
+        spec = self._spec(service_id)
+        kind = spec["kind"]
+        if kind == "systemd":
+            if not self._service_state(spec).startswith("Running"):
+                self._log(f"{spec['name']} is already stopped.")
+                return
+            auth = shutil.which("pkexec")
+            if not auth:
+                self._log("Cannot stop Ollama: pkexec is unavailable for system-service authorization.")
+                return
+            self._launch_process(service_id, auth, ["systemctl", "stop", spec["unit"]], str(Path.home()))
+            return
+        if kind == "user-systemd":
+            if not self._service_state(spec).startswith("Running"):
+                self._log(f"{spec['name']} is already stopped.")
+                return
+            self._launch_process(service_id, "systemctl", ["--user", "stop", spec["unit"]], str(Path.home()))
+            return
+        if kind == "docker":
+            if not self._service_state(spec).startswith("Running"):
+                self._log(f"{spec['name']} is already stopped or unavailable.")
+                return
+            path = Path(self._path_for(service_id)).expanduser()
+            if path.is_file():
+                self._launch_process(service_id, str(path), ["stop", spec["container"]], str(Path.home()))
+            else:
+                self._log(f"Docker executable not found: {path}")
+            return
+
+        pids = self._matching_processes(service_id)
+        process = self._processes.get(service_id)
+        if process and process.state() != QProcess.ProcessState.NotRunning:
+            self._log(f"Sending terminate to {spec['name']} started by Model Cleaver.")
+            process.terminate()
+            QTimer.singleShot(5000, lambda proc=process: proc.kill() if proc.state() != QProcess.ProcessState.NotRunning else None)
+        if not pids and (not process or process.state() == QProcess.ProcessState.NotRunning):
+            self._log(f"No managed {spec['name']} process was found to stop.")
+            self.refresh_status()
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                self._log(f"Sent graceful stop to {spec['name']} process {pid}.")
+            except OSError as exc:
+                self._log(f"Could not stop {spec['name']} process {pid}: {exc}")
+        self.refresh_status()
+
+    def _matching_processes(self, service_id: str) -> list[int]:
+        spec = self._spec(service_id)
+        root = Path(self._path_for(service_id)).expanduser()
+        matches: list[int] = []
+        try:
+            proc_entries = Path("/proc").iterdir()
+        except OSError:
+            return matches
+        for entry in proc_entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                args = (entry / "cmdline").read_bytes().decode(errors="replace").replace("\0", " ")
+            except OSError:
+                continue
+            if service_id == "hermes":
+                matched = str(root) in args or ".hermes/hermes-agent" in args
+            elif service_id == "comfyui":
+                matched = str(root) in args and "main.py" in args
+            elif service_id == "bonsai":
+                matched = str(root) in args and ("llama-server" in args or "start_llama_server.sh" in args)
+            elif service_id == "a1111":
+                matched = str(root) in args and ("launch.py" in args or "webui.sh" in args)
+            else:
+                matched = False
+            if matched:
+                matches.append(int(entry.name))
+        return matches
+
+    def stop_all_services(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Stop local AI services?",
+            "This stops the configured AI services: Hermes, ComfyUI, Bonsai llama.cpp, OpenClaw, Open WebUI, Ollama, and A1111 when running.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for service_id in ("hermes", "comfyui", "bonsai", "openclaw", "openwebui", "ollama", "a1111"):
+            self.stop_service(service_id)
+
+    def _log(self, message: str) -> None:
+        if self._log_message:
+            self._log_message(message)

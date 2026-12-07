@@ -28,10 +28,11 @@ class AppProfile:
     window_geometry: str = ""
     discovered_models: list[dict] = field(default_factory=list)
     model_scan_completed_utc: str = ""
+    service_paths: dict[str, str] = field(default_factory=dict)
     extra_settings: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return {"schema_version": 3, **asdict(self)}
+        return {"schema_version": 4, **asdict(self)}
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppProfile":
@@ -62,6 +63,9 @@ class AppProfile:
                 else []
             ),
             model_scan_completed_utc=str(data.get("model_scan_completed_utc", "")),
+            service_paths={str(k): str(v) for k, v in data.get("service_paths", {}).items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(data.get("service_paths", {}), dict)
+            else {},
             extra_settings=data.get("extra_settings", {}) if isinstance(data.get("extra_settings", {}), dict) else {},
         )
 

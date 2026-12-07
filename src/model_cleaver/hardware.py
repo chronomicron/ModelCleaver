@@ -101,7 +101,11 @@ def scan_hardware() -> HardwareSnapshot:
             check=False,
         )
         if result.returncode != 0:
-            note = result.stderr.strip() or "nvidia-smi did not return GPU data."
+            note = (
+                result.stderr.strip()
+                or result.stdout.strip()
+                or f"nvidia-smi exited with status {result.returncode} without diagnostic output."
+            )
         else:
             for line in result.stdout.splitlines():
                 fields = [part.strip() for part in line.split(",", 7)]

@@ -32,6 +32,9 @@ class HardwarePage(QWidget):
         gpu_layout = QVBoxLayout(gpu_panel)
         gpu_layout.setContentsMargins(0, 0, 0, 0)
         gpu_layout.addWidget(QLabel("Select GPUs to include in future fit plans."))
+        self.scan_status = QLabel("Hardware scan has not run.")
+        self.scan_status.setWordWrap(True)
+        gpu_layout.addWidget(self.scan_status)
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Use", "GPU", "VRAM total", "VRAM free", "Driver", "PCI bus"]
@@ -90,6 +93,11 @@ class HardwarePage(QWidget):
         previous_selection = set(self.selected_gpu_uuids())
         snapshot = scan_hardware()
         self.snapshot = snapshot
+        if snapshot.gpus:
+            self.scan_status.setText(f"Detected {len(snapshot.gpus)} NVIDIA GPU(s).")
+        else:
+            detail = snapshot.note or "No NVIDIA devices were reported."
+            self.scan_status.setText(f"No NVIDIA GPUs detected. {detail}")
         details = [
             f"Computer: {snapshot.computer_name}",
             f"Processor: {snapshot.processor}",

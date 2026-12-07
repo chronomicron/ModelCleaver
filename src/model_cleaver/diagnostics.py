@@ -53,6 +53,69 @@ def _package_check(distribution: str, import_name: str, *, required: bool) -> Ch
         )
 
 
+def _nvidia_smi_check() -> Check:
+    """Check that nvidia-smi can query the driver and enumerate NVIDIA GPUs."""
+    path = which("nvidia-smi")
+    if not path:
+        return Check(
+            name="nvidia-smi",
+            status="optional",
+            detail="not found on PATH; NVIDIA GPUs cannot be inventoried",
+            guidance="Install or repair the NVIDIA driver through Linux Mint Driver Manager, then restart Model Cleaver.",
+        )
+
+    try:
+        result = subprocess.run(
+            [path, "--query-gpu=name,driver_version", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return Check(
+            name="nvidia-smi",
+            status="problem",
+            location=path,
+            detail=f"could not query the NVIDIA driver: {exc}",
+            guidance="Check the NVIDIA driver installation and try the scan again.",
+        )
+
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exited with status {result.returncode}"
+        return Check(
+            name="nvidia-smi",
+            status="problem",
+            location=path,
+            detail=detail,
+            guidance=(
+                "If NVIDIA packages were recently updated, reboot to load the matching kernel driver. "
+                "If the error remains, check the NVIDIA driver installation in Linux Mint Driver Manager."
+            ),
+        )
+
+    rows = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not rows:
+        return Check(
+            name="nvidia-smi",
+            status="problem",
+            location=path,
+            detail="the command ran but returned no NVIDIA GPU records",
+            guidance="Check that the NVIDIA driver is active and the GPUs are visible to this system.",
+        )
+
+    names = [row.rsplit(",", 1)[0].strip() for row in rows]
+    drivers = [row.rsplit(",", 1)[-1].strip() for row in rows]
+    driver_versions = ", ".join(dict.fromkeys(drivers))
+    return Check(
+        name="nvidia-smi",
+        status="ready",
+        version=f"{len(rows)} GPU(s); driver {driver_versions}",
+        location=path,
+        detail="Detected: " + "; ".join(names),
+    )
+
+
 def _command_check(command: str, version_args: tuple[str, ...] = ("--version",)) -> Check:
     path = which(command)
     if not path:
@@ -96,7 +159,7 @@ def run_diagnostics() -> list[Check]:
             guidance="Use Python 3.10 or newer for this project.",
         ),
         _package_check("PySide6-Essentials", "PySide6", required=True),
-        _command_check("nvidia-smi"),
+        _nvidia_smi_check(),
         _command_check("nvcc"),
         _command_check("llama-server"),
     ]

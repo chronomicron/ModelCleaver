@@ -28,6 +28,7 @@ from model_cleaver.ui.diagnostics_page import DiagnosticsPage
 from model_cleaver.ui.hardware_page import HardwarePage
 from model_cleaver.ui.metal import RivetedFrame
 from model_cleaver.ui.models_page import ModelsPage
+from model_cleaver.ui.services_page import ServicesPage
 from model_cleaver.ui.tools_page import ToolsPage
 from model_cleaver.ui.workflow_pages import WorkflowPage
 
@@ -36,6 +37,7 @@ class MainWindow(QMainWindow):
     NAV_ITEMS = [
         ("Hardware", "▣", "Detected cards and system details"),
         ("Software", "⌘", "Drivers, runtimes, and tools"),
+        ("Services", "◉", "Local AI services and applications"),
         ("Models", "▤", "Local model inventory"),
         ("Quantization", "◈", "Weight formats and conversion plans"),
         ("Placement", "⇄", "GPU, CPU, and memory placement"),
@@ -99,11 +101,14 @@ class MainWindow(QMainWindow):
         self.models_page.activity_finished.connect(self.console.stop_activity)
         self.models_page.scan()
         self.tools_page = ToolsPage()
-        self.diagnostics_page = DiagnosticsPage()
+        self.services_page = ServicesPage(self.profile, self.console.write)
+        self.services_page.profile_save_requested.connect(self.save_profile_settings)
+        self.diagnostics_page = DiagnosticsPage(self.console.write)
 
         self.page_by_name: dict[str, QWidget] = {
             "Hardware": self.hardware_page,
             "Software": self.tools_page,
+            "Services": self.services_page,
             "Models": self.models_page,
             "Quantization": WorkflowPage(
                 "Quantization strategy",
@@ -384,6 +389,7 @@ class MainWindow(QMainWindow):
         self.profile.model_search_paths = list(self.models_page.search_paths)
         self.profile.selected_gpu_uuids = self.hardware_page.selected_gpu_uuids()
         self.profile.hardware_details_collapsed = not self.hardware_page.details_toggle.isChecked()
+        self.profile.service_paths = dict(self.services_page.service_paths)
         self.profile.active_tab = next(
             (name for name, page in self.page_by_name.items() if page is self.pages.currentWidget()),
             "Hardware",
@@ -413,6 +419,15 @@ class MainWindow(QMainWindow):
             self.models_page.set_profile_save_status(f"Could not save the profile: {exc}")
             self.console.write(f"Profile save error: {exc}")
 
+    def save_profile_settings(self) -> None:
+        self._sync_profile()
+        try:
+            path = save_profile(self.profile)
+            self.statusBar().showMessage(f"Settings saved: {path}", 6000)
+            self.console.write(f"Service settings saved to profile: {path}")
+        except OSError as exc:
+            self.console.write(f"Profile save error: {exc}")
+
     def load_profile_from(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Load Model Cleaver profile", str(Path.home()), "JSON profiles (*.json)"
@@ -432,8 +447,10 @@ class MainWindow(QMainWindow):
         self.profile.discovered_models = loaded.discovered_models
         self.profile.model_scan_completed_utc = loaded.model_scan_completed_utc
         self.profile.extra_settings = loaded.extra_settings
+        self.profile.service_paths = loaded.service_paths
         self.models_page.set_search_paths(loaded.model_search_paths)
         self.hardware_page.apply_profile(self.profile)
+        self.services_page.apply_profile(self.profile)
         self._restore_active_page()
         if loaded.window_geometry:
             self.restoreGeometry(QByteArray.fromHex(loaded.window_geometry.encode("ascii")))
