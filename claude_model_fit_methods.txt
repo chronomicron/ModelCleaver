@@ -1,0 +1,60 @@
+Short list of the most useful additions
+llama.cpp tensor split mode, with its constraints. --split-mode tensor is now documented as experimental tensor parallelism that splits weights and KV across GPUs. It requires Flash Attention, rejects quantized KV, disables auto-fit, and works only for an allow-listed set of architectures. NCCL is used when it is compiled in. The old row mode is deprecated. The catalog covers tensor splitting only generically.
+KV-cache rotation and TurboQuant-style KV types. Community forks add turbo2/3/4 and tq3_0 cache types for llama.cpp. A third-party README says Hadamard KV rotation was merged upstream (#21038). vLLM merged a turboquant_k8v4 KV dtype. The catalog mentions TurboQuant only as a research lead.
+EXL3 (QTIP trellis quantization). This is a distinct format from EXL2 and deserves its own entry. The project documents NVIDIA-only operation, CUDA 12.4+, experimental older-GPU support, and a multi-GPU quantizer. It does not document Pascal support.
+Host-RAM prompt cache and context checkpoints in llama.cpp. Our own server logs show a prompt cache capped at 8,192 MiB and checkpoints every 8,192 tokens, with --cache-ram 0 to disable it. This is a real host-memory and latency knob that is not in the catalog.
+Per-tensor block-size fallback during quantization. Our IQ3_S quantize log shows that ffn_down_exps tensors with 1,152 columns are not divisible by 256, so they fell back to IQ4_NL. The catalog's tensor-shape entry should cite this as a concrete case.
+Expert-streaming engines. Magnitude is already in the catalog. Adding flash-moe (Metal, SSD-streamed experts, author-reported throughput) and a few CUDA-oriented expert-streaming repos would make the family more complete.
+Pascal driver and toolkit lifecycle. The catalog needs a clearer record of which CUDA and driver branches still target sm_61. This matters because sources conflict (see Corrections).
+Proposed Markdown for MODEL_FIT_METHODS.md (for review)
+
+Add under "Runtime placement and memory use":
+
+llama.cpp tensor split (--split-mode tensor): splits weights and KV across selected GPUs. Changes: GPU placement and speed; no artifact change. Requires Flash Attention (-fa on), disallows quantized KV (-ctk/-ctv must be f16/bf16/f32), disables auto-fit (you must size memory yourself), and works only for allow-listed architectures; MoE and hybrid models are largely excluded. Uses NCCL for cross-GPU reductions when compiled with it, and warns when it is absent. Interconnect speed dominates the result. Runtime option; experimental; compatibility must be checked per architecture.
+Pipeline (layer) split with explicit ratios: -ts ratios are normalized and applied in --device order. The KV cache for each layer stays on the GPU that owns that layer. Changes: placement and speed. Runtime option; default and most compatible.
+
+Add under "Active inference memory":
+
+Hadamard / TurboQuant-style KV cache rotation: rotates keys/values (Walsh–Hadamard, sometimes with quantized codebooks) before low-bit cache storage. Upstream llama.cpp reportedly includes a Hadamard KV rotation, while full TurboQuant cache types currently live in forks. Changes: cache memory and possibly attention speed; not weight size. Check the exact build, backend (CUDA on Pascal is unverified), and whether flash attention is required. Runtime/fork-specific; proposal until built and measured on our hardware.
+Host prompt-cache limit (--cache-ram) and context checkpoints: llama.cpp keeps prompt-state snapshots in host RAM for reuse; the limit and checkpoint spacing determine host memory use and repeat-prompt latency. Changes: system RAM and prompt-reuse speed; no GPU or weight change. Runtime option; measure its effect on host RAM.
+
+Add under "Weight representation and quantization":
+
+EXL3 (QTIP-based trellis quantization): ExLlamaV3's format, quantized on the fly with calibration data via a fused Viterbi kernel. Changes: artifact and runtime (ExLlamaV3, not GGUF). Documented as NVIDIA-only with CUDA 12.4+; the project describes only experimental support on older architectures. Candidate for modern NVIDIA; Pascal not documented.
+Block-size constraints in GGUF quantization: some formats need tensor column counts divisible by a block size (for example, 256). Tensors that fail the constraint fall back to a different type, changing their real size. Our IQ3_S conversion of Inkling 2 Mini hit this on 24 expert tensors. Changes: actual artifact size and per-tensor types. Measurement item; always read the quantizer's fallback warnings.
+
+Add under "Model structure / MoE":
+
+Flash-MoE-style SSD expert streaming (Apple Silicon): streams routed expert weights from NVMe on demand with a C/Metal engine. Changes: where expert weights reside and transfer behavior; no artifact shrink. Documented by its author; Apple-specific.
+Methods that reported improvements
+
+These are unverified leads. Each includes the claim as reported, the source, and what evidence is missing.
+
+TurboQuant 3-bit KV cache (fork: unixsysdev llama-turboquant). Reported: about 4.6× K-cache compression with about 4.6% perplexity degradation. Reporter: the fork author, in the repository README, around March 2026. Missing: a Pascal test, task-level evaluation, and the exact model and baseline. The README reports only perplexity.
+TurboQuant+ / llama.cpp KV types (Tom Turney's fork). Reported: a 4.6–4.9× KV reduction and a note that quality loss depends on the base weight quantization (for example, turbo3 perplexity up about 11.4% on a 70B model and about 3.6% on a 104B model). Reporter: the repository author, Apple Silicon/Metal. Missing: CUDA numbers, matched baselines, and independent reproduction.
+llama.cpp tensor parallelism on RTX cards (NVIDIA). Reported: up to about 2× memory capacity and about 1.8× compute performance with both GPUs. Reporter: NVIDIA's developer blog, around COMPUTEX 2026. Missing: any Pascal result, the interconnect and NCCL setup, and the model and workload. Vendor claim on RTX hardware.
+Magnitude streamed MoE (changelog). Reported: up to 1.88× faster decode and about 2.6 GB lower host memory on large MoE models, on Apple Silicon and NVIDIA. Reporter: Magnitude's release notes, 0.3.x-era. Missing: exact hardware, model, and baseline for the NVIDIA numbers. Also note that the GTX 1650 claim in our catalog remains unverified.
+Flash-MoE on Apple Silicon. Reported: about 4.4 tokens/sec on a 397B MoE on a 48 GB MacBook, and about 11.5 tokens/sec on a 35B-A3B model on a 16 GB M4 Mac mini. Reporter: the repository author. Missing: independent runs and quality checks. Not a CUDA or Pascal result.
+Source list
+llama.cpp multi-GPU guide (split modes, tensor allow-list, NCCL, auto-fit limits). Copies found via search; no single authoritative date. Upstream file: docs/multi-gpu.md in ggml-org/llama.cpp.
+NVIDIA Technical Blog, "Build Personal AI Agents on Windows PCs with New Tools from Microsoft and NVIDIA" (COMPUTEX/Build 2026). https://developer.nvidia.com/blog/build-personal-ai-agents-on-windows-pcs-with-new-tools-from-microsoft-and-nvidia/
+ExLlamaV3 repository (EXL3, CPU MoE offload, multi-GPU quantization, KV cache bits). https://github.com/turboderp-org/exllamav3 (search metadata: about 88 days old).
+ExLlamaV3 documentation summary. https://docsearch.algolia.com/mcp/docs/repo/turboderp-org/exllamav3 (secondary; use the repository).
+TurboQuant+ repository (vLLM turboquant_k8v4, upstream Hadamard KV rotation claim, turbo3/turbo4 results). https://github.com/TheTom/turboquant_plus
+llama.cpp Discussion #20969 "TurboQuant – Extreme KV Cache Quantization" (dated Mar 25, 2026). https://github.com/ggml-org/llama.cpp/discussions/20969
+unixsysdev/llama-turboquant (TQ3_0 fork). https://github.com/unixsysdev/llama-turboquant (search metadata: about 257 days old)
+animehacker/llama-turboquant (V-cache extension, 4.57× claim). https://github.com/animehacker/llama-turboquant (about 254 days old)
+Magnitude repository and release notes. https://github.com/magnitudedev/magnitude ; release 0.3.0 at https://github.com/magnitudedev/magnitude/releases/tag/@magnitudedev%2Fcli@0.3.0 ; PR #289 at https://github.com/magnitudedev/magnitude/pull/289
+Flash-MoE (danveloper/flash-moe; tayoun/flash-moe). https://github.com/danveloper/flash-moe ; https://github.com/tayoun/flash-moe
+NVIDIA, "Navigating GPU Architecture Support" (CUDA 13.0 removes offline compile below CC 7.5; driver 580 LTS for older GPUs through mid-2028). https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/ (about 473 days old)
+NVIDIA CUDA 13.0 Release Notes (dated Apr 13, 2026 on the archived page; drops pre-Turing support in several libraries; minimum driver 580.65.06 for 13.0 GA). https://docs.nvidia.com/cuda/archive/13.0.3/pdf/CUDA_Toolkit_Release_Notes.pdf
+NVIDIA CUDA 13.1 and 13.5 release notes (driver-branch table; 13.x requires driver ≥580). https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html
+Corrections to existing entries
+Tensor splitting entry: add that tensor mode needs Flash Attention, cannot use quantized KV, disables auto-fit, is limited to allow-listed architectures, and depends on NCCL. Also note that row is deprecated. Reason: llama.cpp multi-GPU documentation.
+Advanced KV quantization and TurboQuant: TurboQuant is no longer only a paper lead. Its rotation component reportedly exists upstream, while the full cache types remain in forks. Verify this against the llama.cpp commit history before writing it as fact; the upstream claim comes from a third-party README.
+Pascal/CUDA 13 (RELATED_WORK.md and the Pascal entry): the NVIDIA blog and CUDA 13.0 release notes support "no offline compile below CC 7.5." But the CUDA 13.0 notes also drop pre-Turing support in several libraries, and a third-party guide says driver 580 is the last to support Pascal. These sources conflict on how long Pascal keeps working. Our current host driver, 580.178.04, is on the 580 branch, so the practical question is whether the installed toolkit can still target sm_61. Test this, rather than relying on either claim.
+EXL2/EXL3 entry: a secondary article says EXL3 has "no CPU fallback for mixed offload," but the ExLlamaV3 repository describes experimental CPU MoE offloading. Prefer the repository and treat the article as unreliable.
+Looped-architecture entry (Inkling): the GGUF metadata shows loop.count=3, loop.start=6, loop.end=18, and block_count=24. The runtime reports n_layer = 48. Our placement records count "25 layer units," which reflects this runtime count rather than the 24 blocks. Our records should state which unit they use. Whether llama.cpp exposes a runtime loop-count override was not verified.
+Magnitude entry: the repository now documents CUDA VRAM/RAM/SSD tiering and prefetch, so "the Magnitude repository independently documents this design" is accurate. The GTX 1650 and 44 GB model claims remain unverified.
+
+Limits of this review: I ran about nine searches and read snippets rather than full pages. Several dates come only from search metadata ("N days ago"), and I could not confirm the exact upstream merge state of llama.cpp features. None of the methods above has been run on our machine.

@@ -1,0 +1,138 @@
+# Gemini Model Fit Methods & Research Additions
+
+Proposed additions, unverified research leads, and catalog corrections for **Model Cleaver** (`MODEL_FIT_METHODS.md`).
+
+---
+
+## Top Additions to Prioritize
+
+* **Automatic parameter & memory fit (`llama.cpp` `--fit` / `--fit-target` / `--fit-ctx`)**: Directly automates calculating layer offload, tensor splits, and context window sizing against per-device free VRAM margins, removing manual OOM guesswork on mismatched or multi-GPU rigs.
+* **Explicit `--split-mode` and `--main-gpu` tuning**: Distinguishes pipeline-parallel (`layer`) from tensor-parallel (`row` / `tensor`) splitting over PCIe without NVLink, and prevents small primary cards from OOMing when holding the KV cache.
+* **Sub-3-bit Trellis & Non-Linear Codebook Quantization (`ik_llama.cpp` `IQ*_K` / `IQ*_KT` and ExLlamaV3 `EXL3` / QTIP)**: Pushes 27B–70B models into 16 GB total VRAM at higher coherence than standard K-quants, though with strict backend/Pascal compatibility caveats.
+* **Native Ternary / 1.58-bit Inference (`bitnet.cpp` & `llama.cpp` `TQ1_0`/`TQ2_0`)**: Runs models trained natively with ternary weights (`{-1, 0, 1}`) at sub-2-bit storage without post-training quantization collapse.
+* **Speculative Decoding & Multi-Token Prediction (MTP)**: Accelerates memory-bandwidth-bound decode on older GPUs by verifying multiple draft tokens in a single forward pass, trading a small amount of VRAM/compute for higher tokens/sec.
+* **RPC Distributed Multi-Node Inference (`llama.cpp` `rpc-server`)**: Extends the multi-GPU abstraction over Ethernet/network sockets to pool VRAM across older machines when two local cards still fall short.
+
+---
+
+## Proposed Additions for `MODEL_FIT_METHODS.md`
+
+### Quick map additions
+
+| Main goal | Start with | What it can reduce | What it does not automatically reduce |
+| :--- | :--- | :--- | :--- |
+| Automate multi-device memory budgeting | Runtime fit solvers (`--fit`, `--fit-target`, `--fit-ctx`) | Manual OOM trial-and-error; context or GPU layer share to fit free VRAM | Stored artifact size; inter-GPU transfer overhead |
+| Pool memory across separate machines | Network RPC device offload (`llama-rpc-server`) | Per-machine VRAM requirement | Total model size; network latency hurts decode speed |
+| Run ultra-low-bit models with minimal collapse | Trellis/codebook PTQ (`EXL3`, `IQ*_KT`) or native ternary models (`BitNet b1.58`) | Artifact size and loaded weight memory (down to ~1.6–2.5 bpw) | KV cache; older GPUs may lack fast native kernels |
+
+### Methods to try
+
+#### Runtime placement and memory use — leaves model weights unchanged
+
+* **Automatic memory fit and per-device margin tuning (`llama.cpp` `--fit`)** — Uses `llama_params_fit` (enabled by default in recent `llama.cpp` builds) to automatically adjust GPU layer counts, tensor splits, and context length so projected allocations stay within each GPU's free memory minus `--fit-target` (supporting per-device margins such as `--fit-target 2048,256` when one GPU also drives a desktop display).
+  * **Goal / resource reduced:** GPU weight placement, KV-cache allocation, and effective context size; leaves model artifact size and weights unchanged.
+  * **Expected tradeoff & compatibility:** Eliminates manual OOM tuning on mismatched cards, though automatic fallback may silently shrink context (`--fit-ctx`) or push layers to CPU if margins are too tight.
+  * **Evidence:** **documented** (upstream `llama.cpp` `fit-params` README).
+  * **Pascal (SM 6.1) practicality:** High; works with any CUDA-enabled `llama.cpp` build compiled for `sm_61`.
+  * **First experiment:** Run `llama-server` on the GTX 1070 Ti + GTX 1070 with `--fit on --fit-target 1024,256` (giving extra headroom to whichever card drives the Linux Mint display) and log the resolved layer split and context size.
+
+* **Split-mode selection (`layer` vs. `row` vs. `tensor`) and `--main-gpu` assignment** — Controls whether `llama.cpp` assigns contiguous layer blocks per GPU (`--split-mode layer`, pipeline-style) or slices individual tensors across GPUs (`--split-mode row` or experimental `tensor`), while `--main-gpu` designates which card holds non-split buffers and coordinates execution.
+  * **Goal / resource reduced:** Per-GPU weight/KV placement, PCIe bus traffic, and prompt/decode throughput; leaves artifact size unchanged.
+  * **Expected tradeoff & compatibility:** `row` and `tensor` splits require heavy all-reduce synchronization every layer and typically degrade speed over consumer PCIe without NVLink. Note that `row` is marked deprecated in upstream `llama.cpp` docs in favor of experimental `tensor`. Pointing `--main-gpu` at the card with more free headroom prevents OOM as context grows.
+  * **Evidence:** **documented** (upstream `llama.cpp` `docs/multi-gpu.md`).
+  * **Pascal (SM 6.1) practicality:** High for `--split-mode layer` with tuned `--tensor-split`; avoid `row`/`tensor` unless testing over high-lane PCIe with P2P enabled.
+  * **First experiment:** Compare `--split-mode layer` vs. `--split-mode tensor` (if supported by the model architecture) at fixed `-ts` and context length, recording PCIe utilization, prompt eval speed, and decode speed.
+
+* **Distributed inference over RPC (`llama.cpp` `rpc-server`)** — Exposes GPUs or system RAM on secondary machines over TCP/IP as virtual backend devices that participate in `--tensor-split` alongside local GPUs.
+  * **Goal / resource reduced:** Per-node GPU/host memory requirement; leaves artifact size unchanged.
+  * **Expected tradeoff & compatibility:** Allows pooling older cards across separate PCs without hardware upgrades, but network latency bottlenecks token generation and RPC servers lack built-in authentication (requiring trusted LAN/VPN isolation).
+  * **Evidence:** **documented** (upstream `llama.cpp` RPC backend).
+  * **Pascal (SM 6.1) practicality:** High as a fallback when a target model cannot fit inside the dual-1070 host's 16 GB combined VRAM + host RAM budget.
+  * **First experiment:** Split a 30B+ GGUF across the dual-1070 machine and a second local machine over Gigabit Ethernet using `--rpc`, comparing decode t/s against local CPU layer offload.
+
+* **Heterogeneous Vulkan / SYCL / OpenVINO backend execution** — Runs models on non-CUDA or mixed-vendor GPUs via Vulkan (`llama.cpp` `-DGGML_VULKAN=ON`), Intel SYCL, or OpenVINO NNCF weight compression.
+  * **Goal / resource reduced:** Device compatibility, temporary runtime buffers, and throughput; leaves GGUF artifacts unchanged (OpenVINO uses IR format).
+  * **Expected tradeoff & compatibility:** Useful when mixing NVIDIA and AMD/Intel cards or when a newer CUDA toolkit drops older compute capabilities, though Vulkan shaders generally trail native CUDA MMQ/FlashAttention kernels in throughput.
+  * **Evidence:** **documented**.
+  * **Pascal (SM 6.1) practicality:** Useful secondary fallback on Linux Mint if newer CUDA versions drop `sm_61` support, though native CUDA 12.9 builds remain faster on GTX 1070/1070 Ti.
+  * **First experiment:** Build `llama.cpp` with `-DGGML_VULKAN=ON` and benchmark single-card GTX 1070 Ti throughput and VRAM peak against the CUDA 12.9 `sm_61` baseline.
+
+#### Weight compression & architecture-coupled formats — changes stored weights
+
+* **Trellis & non-linear codebook quantization (`EXL3` / QTIP and `ik_llama.cpp` `IQ*_K` / `IQ*_KT`)** — Encodes weights using Hadamard rotations paired with trellis codebooks (`EXL3` in ExLlamaV3, `IQ1_KT`–`IQ4_KT` in `ik_llama.cpp`) or non-linear polynomial lookup tables (`IQ2_K`–`IQ6_K`).
+  * **Goal / resource reduced:** Model artifact size and loaded GPU weight memory (enabling ~1.6–2.5 bpw); requires matching runtime kernels.
+  * **Expected tradeoff & compatibility:** Preserves substantially higher coherence below 3 bpw than standard block-linear K-quants, but requires runtime-specific forks/engines (`ExLlamaV3`/TabbyAPI or `ik_llama.cpp`) and can incur lookup overhead on older GPUs without fast tensor/shared-memory paths.
+  * **Evidence:** **documented** (QTIP paper `arXiv:2406.11235`; `ik_llama.cpp` and `ExLlamaV3` repos).
+  * **Pascal (SM 6.1) practicality:** Uncertain/limited. `ik_llama.cpp` explicitly documents that its primary CUDA optimizations target Turing (SM 7.5+) and that Pascal/Volta fall back to slower CPU paths for some steps; ExLlamaV3 targets modern consumer GPUs.
+  * **First experiment:** Test an `IQ3_K` or `IQ2_KT` GGUF in `ik_llama.cpp` compiled with `sm_61` on a single GTX 1070, checking startup logs for CPU fallbacks and comparing perplexity/decode speed against standard `llama.cpp` `IQ3_XS` / `Q3_K_M`.
+
+* **Native ternary / 1.58-bit models (`BitNet b1.58` via `bitnet.cpp` or `llama.cpp` `TQ1_0`/`TQ2_0`)** — Runs architectures trained from scratch (or continued-pretrained) with ternary weights (`{-1, 0, 1}`), packed at ~1.69 bpw (`TQ1_0`) or ~2.06 bpw (`TQ2_0`) using lookup-table or integer-addition kernels.
+  * **Goal / resource reduced:** Model artifact size, GPU/CPU weight memory, and arithmetic compute cost.
+  * **Expected tradeoff & compatibility:** Cannot be applied post-training to standard FP16/BF16 checkpoints; only works on released ternary model families (e.g., `BitNet-b1.58-2B-4T`, `Falcon3-1.58bit`, `Llama3-8B-1.58`).
+  * **Evidence:** **documented** (`microsoft/BitNet` & `llama.cpp` `TQ1_0`/`TQ2_0`).
+  * **Pascal (SM 6.1) practicality:** Practical on CPU/hybrid setups (`bitnet.cpp` targets edge CPUs) and testable on GPU via `llama.cpp` `TQ1_0`/`TQ2_0` CUDA/Vulkan kernels.
+  * **First experiment:** Benchmark `microsoft/bitnet-b1.58-2B-4T` in `llama.cpp` (`TQ2_0`) on a single GTX 1070 vs. CPU-only `bitnet.cpp` to establish baseline ternary throughput.
+
+#### Throughput & latency optimization — leaves target weights unchanged (or pairs with a draft artifact)
+
+* **Draft-model and Multi-Token Prediction (MTP) speculative decoding** — Uses a small draft model, self-speculation/early exit (`LayerSkip`), n-gram lookup (`Lookahead`), or native model MTP heads (`ik_llama.cpp` / `llama.cpp`) to propose multiple tokens that the target model verifies in one parallel forward pass.
+  * **Goal / resource reduced:** Generation latency / increases throughput (tokens/sec); increases VRAM/RAM footprint if loading a separate draft model and slightly increases temporary activation memory during verification.
+  * **Expected tradeoff & compatibility:** Effective when generation is memory-bandwidth-bound (common on Pascal GDDR5 cards with 256–320 GB/s bandwidth), provided draft acceptance rates are high (e.g., coding, summarization, structured extraction). Fails to speed up—or slows down—creative/high-temperature tasks with low acceptance rates.
+  * **Evidence:** **documented** (`llama.cpp` `llama-speculative` / `llama-lookup`).
+  * **Pascal (SM 6.1) practicality:** High when using zero-extra-VRAM n-gram/prompt lookup speculation or a tiny <1B draft model quantized to Q4_0.
+  * **First experiment:** Run `llama-speculative` on a 14B Q4_K_M target model paired with a 0.5B–1.5B draft model from the same family (or `--draft-max` prompt lookup) on a deterministic code-completion prompt and compare net tokens/sec and VRAM delta.
+
+---
+
+## Methods That Reported Improvements (Unverified Leads)
+
+* **Trellis-Operator Quantization + Post-Quantization LoRA Distillation (`TOQ` / `mango-toq`) — author-reported model card claim.**
+  * **What was reported:** Federico Anastasi reported compressing `Qwen3.8-27B` into a 6.17 GiB 2-bit trellis model (`Qwen3.8-27B-TOQ-v1`) using QTIP/EXL3-style Hadamard-rotated trellis coding combined with 0.39M tokens of KL-divergence logit distillation on layer scales and rank-32 MLP gate corrections, alongside a custom `mango-toq` inference engine supporting CUDA graphs on Pascal and Turing.
+  * **Source:** [Hugging Face model card `federico-anastasi/Qwen3.8-27B-TOQ-v1`](https://huggingface.co/federico-anastasi/Qwen3.8-27B-TOQ-v1) (model card notes reference QTIP `arXiv:2406.11235`).
+  * **What evidence/measurements are missing:** No public benchmark table comparing task accuracy/perplexity against BF16 or `IQ2_XXS`/`EXL3`, no measured prefill/decode tokens/sec on Pascal hardware, and no linked standalone public repository for `mango-toq` at the time of review.
+  * **First check:** Verify whether the `mango-toq` runtime source is publicly accessible and inspectable before attempting to load the non-standard GGUF tensors.
+
+* **Porting `ik_llama.cpp` `IQ*_K` / `IQ*_KS` quant types to upstream `llama.cpp` — community PR report.**
+  * **What was reported:** A community contributor opened an experimental pull request porting non-linear `IQ4_K`, `IQ4_KS`, `IQ4_KSS`, and `IQ3_K` quantization formats from `ik_llama.cpp` into upstream `llama.cpp`, reporting noticeably better quality per bit at 30B+ scale than standard K-quants.
+  * **Source:** [r/LocalLLaMA thread on `llama.cpp` PR for `IQ*_K` / `IQ*_KS`](https://www.reddit.com/r/LocalLLaMA/comments/1r91akx/llamacpp_pr_to_implement_iq_k_and_iq_ks_quants/) (Feb 19, 2026).
+  * **What evidence/measurements are missing:** Merge status into upstream `llama.cpp`, CUDA `sm_61` kernel coverage (whether Pascal executes native CUDA GEMM or falls back to slow dequantization), and side-by-side perplexity/speed logs on Pascal.
+
+* **Vulkan-accelerated BitNet b1.58 inference & LoRA fine-tuning (`QVAC-fabric-llama.cpp`) — vendor blog report.**
+  * **What was reported:** Tether/QVAC reported extending `llama.cpp` with Vulkan kernels and dynamic tiling for `TQ1_0` (1.69 bpw) and `TQ2_0` (2.06 bpw) BitNet models, claiming multi-fold speedups over CPU execution and feasible LoRA fine-tuning up to 13B ternary parameters on consumer/mobile GPUs.
+  * **Source:** [Hugging Face blog: LoRA Fine-Tuning BitNet b1.58 LLMs on Heterogeneous Edge](https://huggingface.co/blog/qvac/fabric-llm-finetune-bitnet) (Mar 17, 2026).
+  * **What evidence/measurements are missing:** Desktop NVIDIA Pascal (`sm_61`) Vulkan driver/shader benchmarks and direct throughput comparison against native CUDA `TQ2_0` kernels.
+
+---
+
+## Corrections to Existing Catalog Entries
+
+1. **Duplicate / Split Entries for `Magnitude` and `Flash-MoE` in "Methods that reported improvements"**
+   * **Existing text:** The `Magnitude` entry has two separate `Sources:` bullet lists under the same item, and `Flash-MoE` appears both under "Methods to try" and "Methods that reported improvements" with `tayoun/flash-moe` listed without a distinct finding.
+   * **Correction & reason:** Consolidate the two `Sources:` lines under `Magnitude` into one list, and clarify in the `Flash-MoE` entry that `danveloper/flash-moe` is the primary repository reporting the 397B/35B-A3B numbers while `tayoun/flash-moe` is a related fork/variant.
+
+2. **Model Naming in `Magnitude` Reported Claim (`Qwen 4 35B-A3B`)**
+   * **Existing text:** "Tom Greenwald reports Qwen 4 35B-A3B at about 11 generated tokens/second..."
+   * **Correction & reason:** Flag `"Qwen 4 35B-A3B"` with `[sic]` (likely referring to Qwen3-30B-A3B or Qwen3.5/Qwen3 MoE variant, as Qwen 3/3.5 uses the `30B-A3B` / `35B-A3B` naming convention) so future searches for the base checkpoint do not fail on a typo in the original social post.
+
+3. **Missing `EXL3` / `BitNet` Links on `Reference shelf`**
+   * **Existing text:** Links to `ExLlamaV3` (`https://github.com/turboderp-org/exllamav3`) and `Bitnet.cpp` are missing or incomplete on the Reference shelf (`Bitnet.cpp` is absent despite ternary/1-bit quantization being a major low-VRAM path).
+   * **Correction & reason:** Add `microsoft/BitNet` (`bitnet.cpp`) and the `BitNet b1.58` / `QTIP` papers to the Reference shelf so the catalog covers native 1.58-bit training alongside post-training quantization.
+
+4. **CUDA 13 vs. Pascal (`sm_61`) Build Nuance**
+   * **Existing text:** Correctly notes that CUDA 13 drops offline NVCC compilation for architectures below CC 7.5 (`sm_61`), recommending CUDA Toolkit 12.9.
+   * **Addition/Clarification:** Add a note that prebuilt Docker images or default CMake configurations using CUDA 12.x/13.x without explicit `-DCMAKE_CUDA_ARCHITECTURES="61"` frequently omit `sm_61`, causing `llama.cpp` to silently fall back to CPU (`gpuSupport=false`) even when the R580 driver supports the card. Always verify `ggml_cuda_init` device detection in the startup log.
+
+---
+
+## Source List
+
+* **llama.cpp `fit-params` documentation & per-device margin issue (#18390)** — [fit-params README](https://github.com/ggml-org/llama.cpp/blob/master/tools/fit-params/README.md) | [Issue #18390](https://github.com/ggml-org/llama.cpp/issues/18390) (Dec 26, 2025)
+* **llama.cpp Multi-GPU Documentation (`split-mode` `layer` / `row` / `tensor`)** — [docs/multi-gpu.md](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md) (Accessed Dec 2026)
+* **ik_llama.cpp Repository & `IQ*_K` / `IQ*_KT` Quantization Discussions** — [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) | [Discussion #8](https://github.com/ikawrakow/ik_llama.cpp/discussions/8) (Jun 13, 2025 – Late 2026)
+* **QTIP: Quantization with Trellises and Incoherence Processing (Tseng et al.)** — [arXiv:2406.11235](https://arxiv.org/abs/2406.11235) (Jun 2024)
+* **Bitnet.cpp: Efficient Edge Inference for Ternary LLMs (Wang et al.)** — [arXiv:2502.11880](https://arxiv.org/html/2502.11880v1) (Feb 17, 2025) | [microsoft/BitNet](https://github.com/microsoft/BitNet)
+* **Docker Model Runner Issue #929 (Pascal `sm_61` CMake Architecture Omission)** — [docker/model-runner#929](https://github.com/docker/model-runner/issues/929) (May 21, 2026)
+* **QVAC-fabric-llama.cpp: LoRA Fine-Tuning BitNet b1.58 LLMs on Heterogeneous Edge** — [Hugging Face Blog](https://huggingface.co/blog/qvac/fabric-llm-finetune-bitnet) (Mar 17, 2026)
+* **Qwen3.8-27B-TOQ-v1 Model Card (Trellis-Operator Quantization + Distillation)** — [federico-anastasi/Qwen3.8-27B-TOQ-v1](https://huggingface.co/federico-anastasi/Qwen3.8-27B-TOQ-v1) (Model card metadata)
+* **r/LocalLLaMA Community Report on `IQ*_K` / `IQ*_KS` Upstream PR** — [Reddit Thread](https://www.reddit.com/r/LocalLLaMA/comments/1r91akx/llamacpp_pr_to_implement_iq_k_and_iq_ks_quants/) (Feb 19, 2026)
+* **SharedLLM & Patrick Hughes Guides on `llama.cpp` `--tensor-split` & `--split-mode`** — [SharedLLM Guide](https://sharedllm.org/blog/llama-cpp-tensor-split.html) (Jul 18, 2026) | [bmdpat Guide](https://bmdpat.com/blog/llama-cpp-multi-gpu-tensor-split-2026) (Jun 8, 2026)
