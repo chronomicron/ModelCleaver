@@ -15,6 +15,20 @@ The first objective is not to claim a maximum based on advertised VRAM. It is to
 - Produce every reduced artifact from a pinned original model. Keep the original and record hashes so variants can be compared fairly.
 - Prefer measured compatibility and results over theoretical fit estimates or claims from other hardware.
 
+## Target product, planned backward
+
+The end product is a guided, resumable optimizer. A user selects a model, hardware profile, workload, and goals such as a minimum context, task-quality floor, response deadline, or memory reserve. Model Cleaver runs supported experiments, preserves the original model, records successes and failures, and recommends a tested configuration with the measured tradeoffs in artifact size, per-device memory, CPU/RAM use, speed, task quality, and reliability. It must label candidates as **pass**, **fail**, or **unmeasured** for each requested workload; recommendations must link to their run evidence.
+
+That result depends on building backward through these capabilities:
+
+1. A useful recommendation requires comparable, task-level results and explicit user constraints.
+2. Comparable results require a resumable campaign runner, stable run records, and fixed workloads/scorers.
+3. A campaign runner requires a constrained search over supported quantization, placement, context, and cache settings, with deterministic validation and stop conditions.
+4. The search requires runtime/model adapters and a measured hardware/software profile.
+5. Therefore, the immediate foundation is trustworthy baseline and candidate measurement; advanced pruning, distillation, and an AI advisor come later.
+
+The existing phases below provide the implementation order for this dependency chain. Build and validate the measurement foundation before spending more time on a larger optimization sweep.
+
 ## Phase 0 — Lock down the experiment questions
 
 **Purpose:** Decide what counts as a useful result before building automation.
@@ -98,6 +112,8 @@ For each device, the usable budget is determined by observed inference runs at a
 - Peak VRAM per GPU, system RAM peak, and method/sampling interval used to collect memory
 - Prompt-processing tokens/sec, generation tokens/sec, and time-to-first-token when available
 - Warmups, repeat count, fixed task prompts, quality scores, and relevant raw outputs/logs
+- Evaluation-item manifest hash, scorer/validator version, process/run IDs, and whether memory/speed observations are process-specific, runtime-reported, or whole-device samples. For telemetry, retain device UUID, measurement phase, sample interval, and timestamps.
+- Each scheduled item's outcome, including truncation, timeout, load failure, and scorer failure; persist results as they complete so an interrupted campaign retains its finished work.
 
 The quality set should be small enough for repeated sweeps, fixed across variants, and targeted to the intended use. A “90% retained quality” claim must name the score and task set; it must not imply 90% of general model capability.
 
@@ -106,6 +122,8 @@ Use a two-tier quality suite: a small, pinned screening subset for every candida
 For speed, use the target runtime's own fixed prompt-processing and generation benchmark first. For llama.cpp, `llama-bench` measures prompt-processing and generation throughput across repeated runs. For server-style workloads, optionally add AIPerf to capture time-to-first-token, inter-token latency, request latency, and throughput. Keep speed, quality, file size, peak memory, and CPU spill as separate measurements; show trade-offs in a graph/table rather than collapsing them into one efficiency score. Hybrid CPU/GPU candidates remain eligible recommendations when they better meet the user's chosen quality/speed preference.
 
 For each model-fit campaign, capture a reference run using the original weights in the ordinary usable configuration, including any CPU-layer or host-memory spill. After quantization and placement optimization, rerun the same prompts, context, and batch settings where supported. Report the speed change and task-quality change against that reference, and label runs separately if the runtime or workload had to change. The optimized run should explicitly state whether all model weights remained on the GPUs.
+
+For paired comparisons, require the same versioned item manifest, not just matching item IDs; include exact rendered prompts, seeds, expected answers/rubrics, hidden-test revisions, and scorer version. Persist each result immediately and distinguish model-quality failures from infrastructure failures. Publish two views where possible: **controlled attribution** (hold runtime and resolved placement fixed while changing one variable) and **best feasible deployment** (allow each candidate its best measured settings under the same workload, memory reserve, and quality floor). Alternate baseline/candidate run order across independent launches to reduce clock, thermal, and background-load bias.
 
 **Deliverable:** Versioned JSON/JSONL run records plus a human-readable summary table. Preserve raw logs with each run.
 
@@ -163,7 +181,7 @@ The campaign runner should support resumable unattended runs: create each candid
 
 The campaign should be a versioned, explainable state machine: inventory/preflight → baseline → candidate generation → compatibility and memory screening → short benchmark → optional advisor proposal → finalist evaluation → recommendation. An optional model advisor may select the next experiment from the accumulated results, but it must return a structured proposal within the supported search space. Deterministic validation, candidate construction, scoring, and measurement remain outside the advisor; save each transition and result for resume/debugging. Unload the candidate before advisor inference and do not run it during speed or quality measurements. Record advisor model/revision, proposal, invalid suggestions, trials to target, and advisor time as optimization-efficiency metrics, separate from the candidate's quality and speed. Compare advisor-guided search with a deterministic-search control under the same candidate budget. Stop when the quality floor is crossed, no compatible candidate remains, or successive candidates show diminishing returns under the user's selected objective. The recommendation should cite the tested configuration and measurements. Define exactly whether CPU-resident weights are executed on CPU or fetched by the GPU; those are different outcomes and must never be reported as the same “CPU share.”
 
-The Results page should make every pass visible on a multi-metric trade-off graph. Use a primary task-quality-versus-generation-speed scatter with the original hybrid baseline, all measured candidates, and a Pareto frontier; let the user select alternate axes for prompt speed, artifact size, GPU-resident weight bytes, or peak per-device memory. Encode placement status visually and link each point to task-level scores, per-GPU memory composition (weights/KV/compute/other), host-mapped weights, CPU-executed layers, context/KV settings, and raw logs. A linked table and per-GPU stacked bars should expose these details without forcing every metric into one unreadable 3D plot. Mark estimates separately from measured points.
+The Results page should make every pass visible on a multi-metric trade-off graph. Use a primary task-quality-versus-generation-speed scatter with the original hybrid baseline, all measured candidates, and a Pareto frontier; let the user select alternate axes for prompt speed, artifact size, GPU-resident weight bytes, or peak per-device memory. Encode placement status visually and link each point to task-level scores, per-GPU memory composition (weights/KV/compute/other), host-mapped weights, CPU-executed layers, context/KV settings, and raw logs. Mark each candidate **pass**, **fail**, or **unmeasured** against the selected workload's per-device headroom, quality floor, context/concurrency requirements, and answer deadline. Show failed runs and uncertainty rather than hiding them; a short speed sample must not qualify a candidate for an unmeasured long-context profile. A linked table and per-GPU stacked bars should expose these details without forcing every metric into one unreadable 3D plot. Mark estimates separately from measured points.
 
 The optimizer must define “best” through user constraints, not a hidden aggregate: examples include maximum generation speed above a quality floor and context target, or minimum artifact size while meeting quality and speed floors. Show the knee/diminishing-return region as an aid, then explain which measured candidate satisfies the selected objective and what was sacrificed to get there. Quality means the scores on pinned tasks; it is not a universal accuracy percentage.
 
@@ -184,6 +202,18 @@ Keep inventory, catalog, planning, and runtime integration as separate Python mo
 ## Phase 8 — Advanced reduction and offload experiments
 
 Only after the baseline is repeatable, investigate structured pruning, distillation, fine-tuning/merging, KV-cache quantization/offload, host-resident weights, or specialized inference engines. Each method gets a separate experiment branch and is compared against the same task checks and relevant baseline. Report when a method changes the model, runs part of it on the CPU, or moves inference state outside GPU memory.
+
+## Immediate next waypoint: harden the measurement foundation
+
+Before expanding the Inkling optimization sweep, make paired runs and partial campaign results trustworthy:
+
+1. Require the same versioned evaluation manifest and scorer for a paired baseline/candidate comparison; reject mismatched item contents even when IDs match.
+2. Save each request result as it completes and preserve timeout, truncation, load, and scoring failures as distinct outcomes.
+3. Associate every memory and timing value with its run/process, device UUID, measurement phase, source, and sampling scope.
+4. Report time to a validated usable answer alongside TTFT, prefill, decode, and total completion time; add a long-prefill workload for the intended context profile.
+5. Verify the report distinguishes controlled attribution from best-feasible deployment and links displayed results to raw records.
+
+**Exit condition:** An interrupted run can resume without losing completed results, and a comparison cannot silently pair different questions or mix measurements from different workloads.
 
 ## First concrete run sequence
 

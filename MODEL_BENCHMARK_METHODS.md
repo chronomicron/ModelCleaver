@@ -43,6 +43,7 @@ Tokens per second is a useful metric when it is tied to a precisely defined phas
 - **Time to first token (TTFT):** request start to first generated token. For an already-loaded server this includes queueing and prompt processing; report model load-to-ready separately.
 - **Inter-token latency (ITL):** time between consecutive output tokens. Report median and tail percentiles when the runtime or client can capture them; the average decode rate can hide pauses.
 - **End-to-end latency:** request submission to completed answer. Include prompt, generation, and serving overhead; report prompt and output lengths alongside it.
+- **Time to usable answer (Astra review):** request submission to the first completed answer that passes the task's predeclared validator or rubric. Record this beside TTFT and total completion time: a fast first token or a high decode rate does not guarantee a correct, complete answer. Report the usable-completion rate over all scheduled items; list truncation, timeout, load failure, and scorer failure separately rather than silently dropping them.
 - **Load time:** process start to model ready, separated into cold load and warm/cache-assisted load where relevant.
 
 ### Concurrent serving metrics
@@ -53,6 +54,8 @@ Tokens per second is a useful metric when it is tied to a precisely defined phas
 
 ### Making speed comparisons fair
 
+- **Warm the serving path before steady-state timing:** start the server and wait for an explicit ready signal, then send a fixed number of untimed warm-up requests before starting the timer for measured requests. Warm-ups should exercise the same request shape and context range as the measured workload so first-use kernel compilation, graph capture, allocator setup, and storage/model loading do not contaminate steady-state throughput or latency. Discard warm-up outputs and timings. Use prompts that will not produce a prefix-cache hit for the measured request, or disable/clear prefix caching when the goal is to time prompt processing. Apply the same warm-up policy to every candidate and record its request count, workload, and completion status.
+- **Keep cold-start measurements separate:** record process start, model-load time, and ready time as their own metrics. Report cold-start and warm steady-state results separately; do not fold model-file loading from HDD, SSD, or NVMe into the steady-state generation timer. If storage and startup experience matter to deployment, compare those separately using the same cold-cache or warm-cache condition and label it.
 - Use the same textual prompts, requested output limits, tokenizer-aware token counts, context occupancy, batch, concurrency, sampling settings, and warm/cold state for a paired comparison.
 - Count tokens with the tested model's tokenizer/runtime. Tokenizers can split identical text differently, so tokens/s across different models are not a perfectly common unit. When comparing unlike models, show characters/s or words/s as an additional descriptive measure, while retaining native tokens/s and end-to-end time.
 - Separate prefill from decode. A model may have excellent prompt-processing rate but slow response generation, or vice versa.
@@ -60,6 +63,7 @@ Tokens per second is a useful metric when it is tied to a precisely defined phas
 - Across different hardware, there is no universal multiplier that makes tokens/s directly comparable. Pin the model, artifact, runtime, workload, and measurement method where possible; otherwise label the comparison as a system-level comparison and include the full configuration. Avoid normalizing with advertised TFLOPS or memory bandwidth alone.
 - For each candidate, save individual repetitions. Use a warm-up policy, then report median, spread (for example min/max or interquartile range), and a confidence interval when the sample count supports it. Run more repetitions for close finalists than for initial screening.
 - Log temperatures, power mode, clock behavior, background load, and throttling. If those conditions shift materially between paired runs, mark the result noisy and repeat it.
+- For server workloads, preserve both actual rendered input-token count and its context depth (tokens already occupied before the measured request). Include the output budget within the context limit. A short `pp512`/`tg128` run is a useful continuity check, but add a long-prefill/late-decode workload for candidates intended to serve near their context limit. Save raw client timestamps for request submission, first token, first final-answer content, and completion; label client-observed stream timing separately from backend token timing.
 
 `llama-bench` is a useful microbenchmark for llama.cpp: it distinguishes prompt processing (`pp`), token generation (`tg`), and prompt-plus-generation (`pg`), supports repeated runs, and reports tokens/s and variation. It does not replace task-level or server-level evaluation. For APIs or interactive serving, capture client-side latency and throughput in addition to engine microbenchmarks.
 
@@ -190,11 +194,16 @@ For close candidate scores on the same items (Claude review), use paired uncerta
 
 For different model families, use a shared task dataset and common scoring rules where compatible, but do not assume that the model with the highest tokens/s is best. The useful deployment outcome is task quality at an acceptable latency, memory footprint, and reliability on the specific machine.
 
+**Astra review — separate attribution from deployment choice:** publish both a controlled comparison and a best-feasible deployment comparison. For attribution, hold runtime, resolved placement, context, cache type, batch, device order, and workload fixed while changing one artifact or setting at a time, wherever both candidates fit. For deployment choice, let each candidate use its best feasible placement while keeping the workload, context/concurrency requirement, memory reserve, and task-quality floor the same. If the same placement is infeasible, say so; the deployment comparison still answers which setup is more useful. When changing runtimes, first compare the same artifact across runtimes to characterize backend differences. Alternate baseline/candidate run order across independent launches to reduce bias from clock, thermal, and background-load drift.
+
+**Astra review — validate paired items, not only item IDs:** save a versioned manifest for every evaluation item set, including the exact rendered messages, item IDs/seeds, expected answer or rubric, hidden-test revision where applicable, tokenizer/template identity, and scorer version. Hash the manifest and require the baseline and candidate to use the same hash for a paired comparison. Reject duplicate IDs or mismatched manifests instead of silently pairing different generated questions. Persist each result as it completes so an interrupted campaign retains the completed prefix. Store every scheduled item's outcome, including timeout, truncation, load failure, and scorer failure; report these in the denominator for practical completion, while categorizing infrastructure failures separately from model-quality failures.
+
 ## Run record: required fields
 
 Save one machine-readable record per run, plus raw outputs/logs. At minimum include:
 
 - **Identity:** run ID, UTC timestamp, campaign ID, baseline/candidate label, source revision and file hashes, converted artifact hashes.
+- **Measurement provenance (Astra review):** evaluation manifest hash, dataset/item revision, scorer/validator version, process or server ID, workload/request ID, phase timestamps (load, ready, prefill, decode, teardown), and measurement source/scope. For sampled telemetry, include device UUID, sampling interval, and whether a value is process-specific, runtime-reported, or whole-device observed.
 - **Model:** model family/revision, tokenizer, chat template, modality, weight format/quantization settings, auxiliary files, context limit.
 - **Runtime:** name/version/commit, build flags and backend, driver/toolkit versions, launch arguments, server/client version.
 - **Hardware:** OS/kernel, CPU, RAM, each GPU's model/UUID/VRAM/compute capability, selected device order, PCIe/topology notes, starting free memory, temperature/power/clock notes.
@@ -249,6 +258,8 @@ The GUI should allow the user to inspect tradeoffs instead of hiding them behind
 5. **Performance by prompt/context plot:** separate pp, tg, TTFT, and end-to-end curves across prompt lengths and context profiles. Label model and runtime so curves do not silently combine unlike setups.
 6. **Repeated-run distribution:** box/violin plot or error bars for latency and throughput, with median and sample count. Keep outliers visible and mark noisy/failed runs.
 7. **Campaign history:** ordered steps show which weight or runtime setting changed, what happened to memory, speed, and quality, and why a candidate was rejected. Distinguish estimated from measured points.
+
+**Astra review — show eligibility and evidence status:** for a selected workload profile, mark each candidate `pass`, `fail`, or `unmeasured` against its per-device headroom, quality floors, context/concurrency requirements, and response deadline. Keep failed attempts and uncertainty visible next to the Pareto frontier, and link every plotted point to its run record and raw samples. A candidate with a few short speed repetitions must not appear eligible for a long-context deployment profile until that profile is measured.
 
 When users want a single recommendation, make it constraint-based and explain the rule. Examples: maximize decode rate while meeting a task-specific quality floor and context minimum; maximize quality under a latency limit; minimize file size while staying above selected quality and speed floors. Show the selected point, nearby alternatives, and the measurements behind the recommendation.
 

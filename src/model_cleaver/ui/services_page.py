@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -40,6 +41,8 @@ SERVICE_CATALOG = (
         "kind": "systemd",
         "unit": "ollama",
         "url": "http://127.0.0.1:11434/api/tags",
+        "chat_url": "http://127.0.0.1:11434/v1/chat/completions",
+        "models_url": "http://127.0.0.1:11434/api/ps",
     },
     {
         "id": "comfyui",
@@ -58,6 +61,7 @@ SERVICE_CATALOG = (
         "path_kind": "directory",
         "kind": "process",
         "url": "http://127.0.0.1:8081/health",
+        "chat_url": "http://127.0.0.1:8081/v1/chat/completions",
     },
     {
         "id": "hermes",
@@ -151,6 +155,10 @@ class ServicesPage(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
         self.refresh_status()
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(4000)
+        self._status_timer.timeout.connect(self.refresh_status)
+        self._status_timer.start()
 
     def _path_for(self, service_id: str) -> str:
         spec = self._spec(service_id)
@@ -274,15 +282,18 @@ class ServicesPage(QWidget):
     def _url_ready(url: str) -> bool:
         try:
             with urlopen(url, timeout=0.35) as response:
-                return 200 <= response.status < 500
+                return 200 <= response.status < 400
         except (OSError, URLError, TimeoutError):
             return False
 
     def _service_state(self, spec: dict) -> str:
         service_id = spec["id"]
         process = self._processes.get(service_id)
+        url_ready = bool(spec.get("url") and self._url_ready(spec["url"]))
+        if url_ready:
+            return "Running · responding"
         if process and process.state() != QProcess.ProcessState.NotRunning:
-            return "Starting / running · Model Cleaver"
+            return "Starting · Model Cleaver" if spec.get("url") else "Running · Model Cleaver"
 
         kind = spec["kind"]
         if kind == "systemd":
@@ -298,8 +309,6 @@ class ServicesPage(QWidget):
             if code == 0 and output:
                 return f"Stopped · Docker ({output})"
             return "Not found · Docker container"
-        if spec.get("url") and self._url_ready(spec["url"]):
-            return "Running · responding"
         if self._matching_processes(service_id):
             return "Running · detected process"
 
@@ -315,6 +324,35 @@ class ServicesPage(QWidget):
         else:
             ready = path.exists()
         return "Installed · stopped" if ready else "Not found · configure path"
+
+    def benchmark_server_candidates(self) -> list[dict[str, str]]:
+        """Return ready local OpenAI-compatible services and their advertised model IDs."""
+        candidates: list[dict[str, str]] = []
+        for spec in SERVICE_CATALOG:
+            chat_url = spec.get("chat_url")
+            if not chat_url or not spec.get("url") or not self._url_ready(spec["url"]):
+                continue
+            models_url = spec.get("models_url") or chat_url.rsplit("/", 1)[0] + "/models"
+            try:
+                with urlopen(models_url, timeout=0.8) as response:
+                    payload = json.load(response)
+            except (OSError, URLError, TimeoutError, json.JSONDecodeError, TypeError):
+                continue
+            if spec["id"] == "ollama":
+                models = payload.get("models", []) if isinstance(payload, dict) else []
+                model_ids = [str(item.get("name") or item.get("model")) for item in models if isinstance(item, dict) and (item.get("name") or item.get("model"))]
+            else:
+                models = payload.get("data", []) if isinstance(payload, dict) else []
+                model_ids = [str(item["id"]) for item in models if isinstance(item, dict) and item.get("id")]
+            if not model_ids:
+                continue
+            candidates.append({
+                "service": spec["name"],
+                "url": chat_url,
+                "model_id": model_ids[0] if len(model_ids) == 1 else "",
+                "model_ids": ", ".join(model_ids),
+            })
+        return candidates
 
     def refresh_status(self) -> None:
         for spec in SERVICE_CATALOG:

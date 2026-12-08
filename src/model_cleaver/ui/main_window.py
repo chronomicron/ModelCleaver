@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from model_cleaver.profile import AppProfile, default_profile_path, load_profile, save_profile
 from model_cleaver.ui.console import RunConsole
+from model_cleaver.ui.benchmarks_page import BenchmarksPage
 from model_cleaver.ui.diagnostics_page import DiagnosticsPage
 from model_cleaver.ui.hardware_page import HardwarePage
 from model_cleaver.ui.metal import RivetedFrame
@@ -67,7 +68,7 @@ class MainWindow(QMainWindow):
             f"Settings: {default_profile_path()}" if not self._profile_warning else self._profile_warning
         )
         self.console.write("Model Cleaver interface ready.")
-        self.console.write("Long-running optimization and benchmark workers will report here when connected.")
+        self.console.write("Benchmark commands write live output and durable run records here.")
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -95,6 +96,7 @@ class MainWindow(QMainWindow):
         self.console = RunConsole()
 
         self.hardware_page = HardwarePage(self.profile)
+        self.hardware_page.profile_save_requested.connect(self.save_profile_settings)
         self.models_page = ModelsPage(self.profile)
         self.models_page.profile_save_requested.connect(self.save_profile_automatically)
         self.models_page.activity_started.connect(self.console.start_activity)
@@ -104,6 +106,16 @@ class MainWindow(QMainWindow):
         self.services_page = ServicesPage(self.profile, self.console.write)
         self.services_page.profile_save_requested.connect(self.save_profile_settings)
         self.diagnostics_page = DiagnosticsPage(self.console.write)
+        self.benchmarks_page = BenchmarksPage(
+            self.profile,
+            self.console.write,
+            self.console.start_activity,
+            self.console.stop_activity,
+            self.hardware_page.selected_gpu_uuids,
+            self.services_page.benchmark_server_candidates,
+        )
+        self.models_page.activity_finished.connect(lambda _message: self.benchmarks_page.refresh_models())
+        self.benchmarks_page.profile_save_requested.connect(self.save_profile_settings)
 
         self.page_by_name: dict[str, QWidget] = {
             "Hardware": self.hardware_page,
@@ -138,16 +150,7 @@ class MainWindow(QMainWindow):
                     ("4 · Report", "Save all settings, logs, artifacts, and before/after measurements for review."),
                 ],
             ),
-            "Benchmarks": WorkflowPage(
-                "Before and after comparison",
-                "Each optimization run is intended to preserve a baseline and report the best validated candidate beside it.",
-                [
-                    ("Baseline", "Model revision, format, runtime, settings, memory per device, speed, and task checks."),
-                    ("Candidate", "Artifact hash, placement, context, KV format, peak memory, speed, and task checks."),
-                    ("Result", "Compare fit, prompt processing, generation speed, and quality on the same workload."),
-                ],
-                comparison=True,
-            ),
+            "Benchmarks": self.benchmarks_page,
             "Diagnostics": self.diagnostics_page,
         }
         for name, _glyph, _description in self.NAV_ITEMS:
@@ -369,13 +372,16 @@ class MainWindow(QMainWindow):
             "Quantization": "Compare model formats and plan quality-preserving footprint reductions.",
             "Placement": "Plan GPU, CPU, and memory placement for the selected topology.",
             "Fit Plan": "Prepare a measurable, unattended optimization workflow.",
-            "Benchmarks": "Compare a saved baseline against validated optimized candidates.",
+            "Benchmarks": "Run llama-bench speed measurements and fixed task checks against a local model server.",
             "Diagnostics": "Check application dependencies and report setup guidance.",
         }
         self.page_subtitle.setText(descriptions.get(name, ""))
         for key, button in self.nav_buttons.items():
             button.setChecked(key == name)
         self.profile.active_tab = name
+        if name == "Benchmarks":
+            self.benchmarks_page.refresh_models()
+            self.benchmarks_page.detect_active_server()
 
     def show_about(self) -> None:
         QMessageBox.about(
@@ -424,7 +430,7 @@ class MainWindow(QMainWindow):
         try:
             path = save_profile(self.profile)
             self.statusBar().showMessage(f"Settings saved: {path}", 6000)
-            self.console.write(f"Service settings saved to profile: {path}")
+            self.console.write(f"Profile settings saved to: {path}")
         except OSError as exc:
             self.console.write(f"Profile save error: {exc}")
 
@@ -451,12 +457,14 @@ class MainWindow(QMainWindow):
         self.models_page.set_search_paths(loaded.model_search_paths)
         self.hardware_page.apply_profile(self.profile)
         self.services_page.apply_profile(self.profile)
+        self.benchmarks_page.apply_profile_settings()
         self._restore_active_page()
         if loaded.window_geometry:
             self.restoreGeometry(QByteArray.fromHex(loaded.window_geometry.encode("ascii")))
         self.statusBar().showMessage(f"Profile loaded: {path}", 6000)
 
     def closeEvent(self, event) -> None:
+        self.benchmarks_page.stop_on_close()
         self._sync_profile()
         try:
             path = save_profile(self.profile)

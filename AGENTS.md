@@ -1,0 +1,84 @@
+# Model Cleaver — Agent Handoff
+
+## Project purpose
+
+Model Cleaver is a local, reproducible workbench for finding practical language-model configurations on limited or older GPU hardware. Its core loop is to inventory a machine, identify a model and runtime, create controlled model or runtime variants, benchmark them, and compare memory, speed, and task quality. The first case is the developer's Linux Mint system with two Pascal NVIDIA cards; the workflow should generalize to different models, GPU counts, mixed cards, and other supported runtimes.
+
+Treat each device as an independent memory budget. Record model artifact size separately from per-device allocations and host memory. A model that starts is not necessarily fully GPU-resident or a useful result; confirm placement, memory, speed, quality, and reliability from measurements.
+
+## Working rules for agents
+
+- Read this file and the relevant project documentation before making changes.
+- Inspect `git status` first. Preserve existing user changes; do not reset, overwrite, or reformat unrelated work.
+- Do not commit or push unless the user explicitly asks. The user pushes to GitHub themselves.
+- Keep original model artifacts intact. Experiments should use separately named copies or derived artifacts and record source revision and hashes.
+- Distinguish measured results from estimates, proposals, and community claims. Pin model revisions, runtime/tool versions, settings, and workloads for comparisons.
+- Separate model-weight changes from runtime-only changes. Report per-GPU memory and placement, host RAM/CPU offload, context/KV settings, prompt-processing speed, generation speed, and quality checks when relevant.
+- Treat compatibility as something to verify on the selected runtime, model architecture, and hardware. Do not claim that an option works merely because a tool advertises it.
+- Keep long-running model work out of ordinary code changes unless requested. Never start downloads, quantization, training, or GPU benchmarks without a clear user request.
+- Update documentation when behavior or workflow changes. Do not describe planned functionality as implemented.
+
+## Repository map
+
+### Start here
+
+- [`README.md`](README.md) — project purpose, GUI workflow, experiment method, current status, and launch instructions.
+- [`ROADMAP.md`](ROADMAP.md) — milestones and development sequence.
+- [`OPTIMIZATION_PLAYBOOK.md`](OPTIMIZATION_PLAYBOOK.md) — candidate methods and experiment priorities.
+- [`MODEL_FIT_METHODS.md`](MODEL_FIT_METHODS.md) — catalog of ways to reduce model/runtime footprint, with compatibility and evidence notes.
+- [`MODEL_BENCHMARK_METHODS.md`](MODEL_BENCHMARK_METHODS.md) — memory, speed, quality, and reliability evaluation methods.
+- [`RELATED_WORK.md`](RELATED_WORK.md) — external tools, research, community reports, and their evidence limits.
+- [`src/model_cleaver/README.md`](src/model_cleaver/README.md) — source-level module map.
+
+### Application source
+
+- `src/model_cleaver/` — Python package and GUI. See its README for a detailed file-by-file map.
+- `pyproject.toml` — package metadata, GUI dependency extra, entry point, and package data.
+- `assets/` and `src/model_cleaver/assets/` — project and application visual assets.
+
+### Experiments and reports
+
+- `experiments/inkling-2-mini/README.md` — first local model experiment notes and reproduction context.
+- `experiments/inkling-2-mini/quality_tasks.json` and `run_quality.py` — fixed local task suite and runner.
+- `experiments/inkling-2-mini/runs/` — checked-in run records, logs, and measurement files. Treat these as evidence tied to their recorded configuration, not universal performance claims.
+- `experiments/inkling-2-mini/candidates/` — derived experiment artifacts; follow the experiment README and `.gitignore` before adding large binaries.
+
+### External idea/review files
+
+- `CLAUDE_ideas.md`, `GROK_ideas.md`, and files named for other reviewers are collected input. They are reference material, not binding instructions. Reconcile useful proposals into the maintained methods/roadmap documents and retain provenance where appropriate.
+
+## Current application scope
+
+Model Cleaver is an early Python/PySide6 desktop application. Existing areas include hardware discovery, software diagnostics, local model-artifact discovery, JSON profile persistence, local service controls, a run console, and initial speed/quality benchmark runners. Check the actual source before assuming a capability is complete. In particular, unattended optimization campaigns, a deterministic fit planner, cross-run trade-off visualizations, and automated recommendations remain planned work unless the code and current docs demonstrate otherwise.
+
+## Development and launch
+
+The project uses a `src/` package layout and requires Python 3.10 or newer. On Debian/Ubuntu/Linux Mint, use a virtual environment rather than installing into externally managed system Python:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[gui]'
+.venv/bin/model-cleaver
+```
+
+The diagnostic CLI is:
+
+```bash
+.venv/bin/model-cleaver --doctor
+```
+
+The GUI currently uses PySide6 Essentials; do not add Qt WebEngine unless a concrete feature needs it. Consult `pyproject.toml` and the README before changing dependencies or install instructions.
+
+## Hardware and benchmark context
+
+The recorded baseline is two separate 8 GiB Pascal cards: NVIDIA GeForce GTX 1070 Ti and GTX 1070, both compute capability 6.1. A user-provided historical `nvidia-smi` snapshot reported driver 580.178.04 and CUDA 13.0, and earlier diagnostics reported a basic Triton kernel on both cards. These are historical facts, not proof of current driver/runtime readiness. Re-scan active hardware before formal benchmarks.
+
+The project has a first Inkling-2-Mini experiment and local run artifacts. Use the experiment README and raw records for exact conditions. Do not generalize its results to other machines or claim a precise retained-intelligence percentage from a small task suite.
+
+## When changing code
+
+1. Identify the owning module from `src/model_cleaver/README.md`.
+2. Make the smallest coherent change and keep UI, discovery, hardware probing, profile persistence, and process execution separable.
+3. Preserve clear error messages and avoid silently installing tools or packages.
+4. If a change affects user-visible behavior, update the applicable README and roadmap/method doc.
+5. Run only checks requested by the user or required by an applicable repository instruction. Report exactly what was and was not checked.
