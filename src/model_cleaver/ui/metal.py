@@ -1,4 +1,8 @@
-"""Small painted hardware details for the app's metal frame surfaces."""
+"""Small reusable Qt frame with custom-painted rivet and bevel details for the metallic
+application theme. Painting is local to the widget and does not query hardware or own
+application state.
+Entry point: `RivetedFrame`; used by the console and main-window frame surfaces.
+Version history: see Git history for this file."""
 
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPen

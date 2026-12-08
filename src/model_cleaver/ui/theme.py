@@ -1,4 +1,7 @@
-"""Dark graphite and teal visual system for the desktop shell."""
+"""Shared Qt stylesheet for the graphite, metal, and teal visual system. Centralizes
+presentation rules only; widget structure and behavior belong to the owning UI modules.
+Entry point: `APP_STYLE`; applied once by `ui.app.run()` to the QApplication.
+Version history: see Git history for this file."""
 
 
 APP_STYLE = r"""
@@ -78,6 +81,10 @@ QPushButton:disabled { color: #687477; background: #252b2d; border-color: #41494
 QPushButton#startButton { color: #10201f; font-weight: 700; border-color: #66ded2; background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #75e3d6, stop:1 #30a9a5); }
 QPushButton#startButton:disabled { color: #778482; border-color: #4a5c5d; background: #303a3c; }
 QPushButton#smallAction { padding: 4px 7px; font-size: 8pt; }
+QPushButton#hardwareCategory:checked {
+    color: #10201f; font-weight: 700; border-color: #66ded2;
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #75e3d6, stop:1 #30a9a5);
+}
 QLabel#workflowHeading, QLabel#workflowCardTitle, QLabel#comparisonTitle { color: #50d2cd; font-weight: 700; letter-spacing: 0.7px; }
 QLabel#workflowCardText, QLabel#comparisonMetric { color: #c1cecf; font-size: 9pt; }
 QSplitter::handle { background: #465459; }

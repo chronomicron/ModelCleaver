@@ -1,4 +1,9 @@
-"""JSON persistence for user-editable Model Cleaver settings."""
+"""Defines the user-settings profile and JSON persistence boundary. Chooses a platform
+configuration directory, migrates older search-path settings, and saves through a
+same-directory temporary file before replacement; profile contents are user settings,
+not a hardware snapshot.
+Entry points: `load_profile()` and `save_profile()`; owned and synchronized by `MainWindow`.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 
@@ -83,6 +88,7 @@ def load_profile(path: str | Path | None = None) -> AppProfile:
 def save_profile(profile: AppProfile, path: str | Path | None = None) -> Path:
     profile_path = Path(path) if path is not None else default_profile_path()
     profile_path.parent.mkdir(parents=True, exist_ok=True)
+    # The temporary file shares the target directory so replace remains atomic on that filesystem.
     temporary_path = profile_path.with_suffix(profile_path.suffix + ".tmp")
     temporary_path.write_text(json.dumps(profile.to_dict(), indent=2) + "\n", encoding="utf-8")
     temporary_path.replace(profile_path)

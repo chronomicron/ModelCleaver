@@ -1,4 +1,9 @@
-"""Bootstrap the GUI or its dependency-independent diagnostic report."""
+"""Command-line entry point for Model Cleaver. Routes --doctor to standard-library
+checks and imports the PySide6 application lazily for normal startup, so diagnostics
+remain usable when the GUI extra is absent. Prints setup guidance to stderr and
+returns process exit codes; it does not install dependencies.
+Entry point: `main()` via the `model-cleaver` console script; imports `ui.app.run()` for GUI startup.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ def main() -> int:
         return 0 if all(item.ok for item in report) else 1
 
     try:
+        # Keep the doctor path independent from PySide6 and all other GUI imports.
         from model_cleaver.ui.app import run
     except ImportError as exc:
         print(

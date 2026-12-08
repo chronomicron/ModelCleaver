@@ -1,4 +1,8 @@
-"""Explanatory pages for planned optimization workflow areas."""
+"""Reusable explanatory placeholders for workflow areas that do not yet have dedicated
+implementations. These pages describe current/planned scope and do not perform model
+planning, optimization campaigns, or benchmark analysis.
+Entry point: `WorkflowPage`; instantiated by `MainWindow` for placeholder workflow areas.
+Version history: see Git history for this file."""
 
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 

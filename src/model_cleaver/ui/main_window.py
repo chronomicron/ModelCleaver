@@ -1,4 +1,9 @@
-"""Metallic, workflow-oriented shell for the Model Cleaver desktop app."""
+"""Application shell that builds navigation, workflow pages, shared console, menus, and
+the optimization-plan panel. Coordinates profile load/save and passes narrow callbacks
+between pages; inventory, scanning, and process execution remain in their owning
+modules. Closing the window stops active benchmark work and saves user settings.
+Entry point: `MainWindow`; constructed by `ui.app.run()` and coordinates pages, shared state, and profile lifecycle.
+Version history: see Git history for this file."""
 
 from pathlib import Path
 
@@ -394,7 +399,7 @@ class MainWindow(QMainWindow):
     def _sync_profile(self) -> None:
         self.profile.model_search_paths = list(self.models_page.search_paths)
         self.profile.selected_gpu_uuids = self.hardware_page.selected_gpu_uuids()
-        self.profile.hardware_details_collapsed = not self.hardware_page.details_toggle.isChecked()
+        # Keep the legacy field round-trippable for older profiles; category pages no longer use it.
         self.profile.service_paths = dict(self.services_page.service_paths)
         self.profile.active_tab = next(
             (name for name, page in self.page_by_name.items() if page is self.pages.currentWidget()),

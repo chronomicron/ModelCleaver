@@ -1,4 +1,8 @@
-"""Local tool inventory with version and location in separate columns."""
+"""Presentation of the diagnostic service's local package and executable status,
+version, and path fields. Refresh is read-only and does not install, update, or launch
+the listed tools.
+Entry point: `ToolsPage`; instantiated by `MainWindow` and refreshed from `diagnostics.py`.
+Version history: see Git history for this file."""
 
 from PySide6.QtWidgets import QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 

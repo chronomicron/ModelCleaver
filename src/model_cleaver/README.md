@@ -2,6 +2,8 @@
 
 This guide maps the Python package to its responsibilities. The maintained project overview and workflow are in the repository-root [`README.md`](../../README.md); agent onboarding rules are in [`AGENTS.md`](../../AGENTS.md).
 
+Python module headers summarize each file's responsibilities, public entry points, and important caller/dependency paths. Use Git history for file version history; source files do not carry manually maintained per-file version numbers.
+
 ## Package layout
 
 ```text
@@ -21,9 +23,9 @@ src/model_cleaver/
 
 - [`__main__.py`](__main__.py) — command-line entry point. Parses app/doctor invocation and delegates environment reporting to diagnostics or launches the GUI.
 - [`diagnostics.py`](diagnostics.py) — checks Python packages and external commands, including NVIDIA tooling; formats the diagnostic report. Keep the doctor path usable without importing the GUI toolkit.
-- [`hardware.py`](hardware.py) — host and GPU inventory data structures and discovery. Collects CPU, RAM, OS, GPU properties, and available telemetry from system tools.
+- [`hardware.py`](hardware.py) — host, GPU, and visible block-storage inventory. `scan_hardware()` collects CPU/RAM and board identifiers from OS/DMI interfaces, optionally reads SMBIOS Type 17 slot records through `dmidecode` when available to the current user, builds storage relationships from `lsblk`, and gathers GPU/hwmon/powercap telemetry. Privileged access is never required; protected or absent sources are reported unavailable.
 - [`model_discovery.py`](model_discovery.py) — common model search paths, artifact recognition, model-name inference, and scanning of user-selected folders. It lists local artifacts; it does not download or modify models.
-- [`profile.py`](profile.py) — application profile schema, default profile location, and JSON load/save behavior. Add persisted user preferences here rather than embedding profile-file logic in widgets.
+- [`profile.py`](profile.py) — application profile schema, default profile location, and JSON load/save behavior. `MainWindow` owns `load_profile()`/`save_profile()` calls. Add persisted user preferences here rather than embedding profile-file logic in widgets.
 - [`cleaverbench.py`](cleaverbench.py) — standalone experimental benchmark/task-suite implementation. Treat as evaluation code; inspect its CLI and task definitions before reusing it in the GUI.
 - [`__init__.py`](__init__.py) — package initialization and version metadata.
 
@@ -34,7 +36,7 @@ src/model_cleaver/
 - [`ui/theme.py`](ui/theme.py) — application-wide Qt stylesheet and visual palette.
 - [`ui/metal.py`](ui/metal.py) — custom metallic/riveted frame painting used by the visual design.
 - [`ui/console.py`](ui/console.py) — bottom output console, persistent session log, elapsed-time heartbeat, clear-view behavior, and log-folder access.
-- [`ui/hardware_page.py`](ui/hardware_page.py) — hardware inventory presentation, selected GPU controls, hardware refresh, and user-provided PSU setting.
+- [`ui/hardware_page.py`](ui/hardware_page.py) — category-based hardware inventory (GPU detail cards, motherboard/CPU/RAM, hierarchical drive/partition/mount storage, and grouped power/cooling sensors), selected GPU controls, refresh, and profile-saved user-provided PSU details. `MainWindow` uses `selected_gpu_uuids()` to supply benchmark selection.
 - [`ui/tools_page.py`](ui/tools_page.py) — software/tool readiness table sourced from diagnostics.
 - [`ui/diagnostics_page.py`](ui/diagnostics_page.py) — in-app diagnostics report and refresh action.
 - [`ui/models_page.py`](ui/models_page.py) — model-folder controls, asynchronous scans, artifact table, and profile updates from discovered models.

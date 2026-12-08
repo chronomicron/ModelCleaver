@@ -1,4 +1,8 @@
-"""Dependency and tool checks that use only Python's standard library."""
+"""Read-only checks for the active Python environment and selected local tools. Uses
+standard-library package metadata and bounded subprocess queries, reports missing
+requirements with guidance, and never installs software or starts model workloads.
+Entry points: `run_diagnostics()` and `format_report()`; called by `__main__` and the Diagnostics/Tools pages.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 

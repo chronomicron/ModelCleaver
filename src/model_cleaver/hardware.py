@@ -1,4 +1,10 @@
-"""Read-only host and NVIDIA GPU discovery."""
+"""Read-only host, GPU, sensor, and visible-storage inventory. Linux procfs/sysfs and
+DMI provide host details; nvidia-smi, lsblk, optional dmidecode, hwmon, and powercap
+provide hardware-specific values when exposed. Probes are bounded and best-effort;
+CPU power sampling briefly waits between energy-counter reads, and unavailable data
+is represented as missing rather than estimated.
+Entry point: `scan_hardware()`; called by the Hardware page and serialized through `HardwareSnapshot.to_dict()`.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 
@@ -6,7 +12,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 import os
 import platform
+import re
 import socket
+import json
+import shutil
 import subprocess
 import time
 
@@ -55,6 +64,7 @@ def _cpu_package_power_w(sample_seconds: float = 0.12) -> float | None:
             max_path = zone / "max_energy_range_uj"
             maximum = int(max_path.read_text().strip()) if max_path.exists() else None
             started = time.monotonic()
+            # powercap exposes cumulative energy, so a short pair of reads is needed for watts.
             time.sleep(sample_seconds)
             end = int(energy_path.read_text().strip())
             elapsed = time.monotonic() - started
@@ -113,6 +123,20 @@ class GPU:
     power_limit_w: float | None
     temperature_c: float | None
     fan_percent: float | None
+    utilization_percent: float | None
+
+
+@dataclass(frozen=True)
+class StorageDevice:
+    name: str
+    parent_name: str
+    model: str
+    kind: str
+    size_bytes: int | None
+    filesystem: str
+    mount_points: str
+    free_bytes: int | None
+    mounts: tuple[dict, ...]
 
 
 @dataclass(frozen=True)
@@ -128,6 +152,12 @@ class HardwareSnapshot:
     cpu_temperature_c: float | None
     cpu_temperature_sensor: str
     memory_total_mib: int | None
+    memory_available_mib: int | None
+    motherboard_vendor: str
+    motherboard_model: str
+    memory_slots: tuple[dict, ...]
+    storage: tuple[StorageDevice, ...]
+    sensors: tuple[dict, ...]
     gpus: tuple[GPU, ...]
     note: str = ""
 
@@ -144,6 +174,12 @@ class HardwareSnapshot:
             "cpu_temperature_c": self.cpu_temperature_c,
             "cpu_temperature_sensor": self.cpu_temperature_sensor,
             "memory_total_mib": self.memory_total_mib,
+            "memory_available_mib": self.memory_available_mib,
+            "motherboard_vendor": self.motherboard_vendor,
+            "motherboard_model": self.motherboard_model,
+            "memory_slots": list(self.memory_slots),
+            "storage": [asdict(item) for item in self.storage],
+            "sensors": list(self.sensors),
             "gpus": [asdict(gpu) for gpu in self.gpus],
             "note": self.note,
         }
@@ -157,6 +193,104 @@ def _memory_total_mib() -> int | None:
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+def _memory_values() -> tuple[int | None, int | None]:
+    values: dict[str, int] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            if key in {"MemTotal", "MemAvailable"}:
+                values[key] = int(rest.split()[0]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return values.get("MemTotal"), values.get("MemAvailable")
+
+
+def _dmi(name: str) -> str:
+    for path in (Path("/sys/class/dmi/id") / name, Path("/sys/devices/virtual/dmi/id") / name):
+        try:
+            value = path.read_text().strip()
+            if value and value.lower() not in {"none", "default string", "to be filled by o.e.m."}:
+                return value
+        except OSError:
+            continue
+    return ""
+
+
+def _storage_inventory() -> tuple[StorageDevice, ...]:
+    devices: list[StorageDevice] = []
+    try:
+        result = subprocess.run(["lsblk", "--json", "--bytes", "--output", "NAME,MODEL,TYPE,SIZE,FSTYPE,MOUNTPOINTS"], capture_output=True, text=True, timeout=5, check=False)
+        if result.returncode == 0:
+            # Keep lsblk's parent-child relationship so the UI can render drives and partitions.
+            def walk(items, parent_name=""):
+                for item in items:
+                    mounts = [m for m in (item.get("mountpoints") or [item.get("mountpoint")]) if m]
+                    mount_info = []
+                    for mount in mounts:
+                        try: free = shutil.disk_usage(mount).free
+                        except OSError: free = None
+                        mount_info.append({"path": mount, "free_bytes": free})
+                    free = mount_info[0]["free_bytes"] if mount_info else None
+                    name = str(item.get("name") or "")
+                    devices.append(StorageDevice(name, parent_name, str(item.get("model") or "").strip(), str(item.get("type") or ""), item.get("size"), str(item.get("fstype") or ""), ", ".join(mounts), free, tuple(mount_info)))
+                    walk(item.get("children") or [], name)
+            walk(json.loads(result.stdout).get("blockdevices", []))
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        pass
+    return tuple(devices)
+
+
+def _memory_slot_inventory() -> dict:
+    """Read memory-device slot counts from unprivileged SMBIOS decoding when allowed."""
+    try:
+        # Do not elevate: dmidecode may fail for an ordinary user, which is a supported outcome.
+        result = subprocess.run(
+            ["dmidecode", "--type", "17"], capture_output=True, text=True,
+            timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"total": None, "populated": None, "source": "", "note": "dmidecode unavailable; SMBIOS slot data not read"}
+    if result.returncode != 0:
+        return {"total": None, "populated": None, "source": "", "note": "SMBIOS Type 17 data unavailable without additional permissions or firmware support"}
+    records = [block for block in result.stdout.split("\n\n") if "DMI type 17" in block and "Memory Device" in block]
+    if not records:
+        return {"total": None, "populated": None, "source": "dmidecode SMBIOS Type 17", "note": "No memory-device slot records reported"}
+    sizes = []
+    for record in records:
+        match = re.search(r"^\s*Size:\s*(.+?)\s*$", record, re.MULTILINE)
+        sizes.append(match.group(1).strip() if match else None)
+    populated_values = [size for size in sizes if size is not None]
+    populated = None
+    if len(populated_values) == len(sizes):
+        populated = sum(size.lower() not in {"no module installed", "unknown", "not installed"} for size in populated_values)
+    return {
+        "total": len(records),
+        "populated": populated,
+        "source": "dmidecode SMBIOS Type 17",
+        "note": "SMBIOS reports firmware-defined memory-device records; counts can be incomplete or inaccurate on some systems",
+    }
+
+
+def _hwmon_sensors() -> tuple[dict, ...]:
+    sensors = []
+    for device in Path("/sys/class/hwmon").glob("hwmon*"):
+        try: source = (device / "name").read_text().strip()
+        except OSError: continue
+        for path in device.glob("temp*_input"):
+            try:
+                label_path = path.with_name(path.name.replace("_input", "_label"))
+                label = label_path.read_text().strip() if label_path.exists() else path.stem.replace("_input", "")
+                sensors.append({"kind": "Temperature", "label": label, "value": f"{int(path.read_text().strip()) / 1000:.1f} °C", "source": source})
+            except (OSError, ValueError): pass
+        for path in device.glob("fan*_input"):
+            try:
+                label_path = path.with_name(path.name.replace("_input", "_label"))
+                label = label_path.read_text().strip() if label_path.exists() else path.stem.replace("_input", "")
+                sensors.append({"kind": "Fan", "label": label, "value": f"{int(path.read_text().strip())} RPM", "source": source})
+            except (OSError, ValueError): pass
+    return tuple(sensors)
 
 
 def _cpu_details() -> tuple[int | None, float | None]:
@@ -195,9 +329,10 @@ def scan_hardware() -> HardwareSnapshot:
         result = None
         telemetry_level = 0
         telemetry_error = ""
+        # Drivers expose different query fields; retry with smaller field sets instead of losing the GPU inventory.
         for level, fields in (
-            (2, f"{base_fields},{pcie_power_fields},{thermal_fields}"),
-            (1, f"{base_fields},{pcie_power_fields}"),
+            (2, f"{base_fields},{pcie_power_fields},{thermal_fields},utilization.gpu"),
+            (1, f"{base_fields},{pcie_power_fields},utilization.gpu"),
             (0, base_fields),
         ):
             attempt = subprocess.run(
@@ -221,13 +356,14 @@ def scan_hardware() -> HardwareSnapshot:
         if result is not None:
             for line in result.stdout.splitlines():
                 fields = [part.strip() for part in line.split(",")]
-                expected_lengths = {0: 8, 1: 12, 2: 14}
+                expected_lengths = {0: 8, 1: 13, 2: 15}
                 if len(fields) != expected_lengths[telemetry_level]:
                     continue
                 index, name, uuid, total, free, driver, pci, compute = fields[:8]
                 optional = fields[8:]
                 pcie_gen, pcie_width, power_draw, power_limit = optional[:4] if telemetry_level >= 1 else ("", "", "", "")
                 temperature, fan = optional[4:6] if telemetry_level >= 2 else ("", "")
+                utilization = optional[-1] if telemetry_level >= 1 else ""
                 arch = _architecture(compute)
                 tensor_cores = "None" if compute.startswith(("5.", "6.")) else (
                     "Present · count not reported" if arch != "Unknown" else "Unknown"
@@ -241,7 +377,7 @@ def scan_hardware() -> HardwareSnapshot:
                     GPU(
                         index, name, uuid, int(total), int(free), driver, pci, compute,
                         arch, tensor_cores, link, _optional_float(power_draw), _optional_float(power_limit),
-                        _optional_float(temperature), _optional_float(fan),
+                        _optional_float(temperature), _optional_float(fan), _optional_float(utilization),
                     )
                 )
             if not gpus:
@@ -252,6 +388,7 @@ def scan_hardware() -> HardwareSnapshot:
     physical_cores, cpu_frequency_mhz = _cpu_details()
     cpu_package_power_w = _cpu_package_power_w()
     cpu_temperature_c, cpu_temperature_sensor = _cpu_temperature_c()
+    memory_total, memory_available = _memory_values()
     return HardwareSnapshot(
         computer_name=socket.gethostname(),
         operating_system=f"{platform.system()} {platform.release()}",
@@ -263,7 +400,13 @@ def scan_hardware() -> HardwareSnapshot:
         cpu_package_power_w=cpu_package_power_w,
         cpu_temperature_c=cpu_temperature_c,
         cpu_temperature_sensor=cpu_temperature_sensor,
-        memory_total_mib=_memory_total_mib(),
+        memory_total_mib=memory_total,
+        memory_available_mib=memory_available,
+        motherboard_vendor=_dmi("board_vendor"),
+        motherboard_model=" ".join(filter(None, (_dmi("board_name"), _dmi("board_version")))),
+        memory_slots=(_memory_slot_inventory(),),
+        storage=_storage_inventory(),
+        sensors=_hwmon_sensors(),
         gpus=tuple(gpus),
         note=note,
     )

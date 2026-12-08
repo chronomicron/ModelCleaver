@@ -1,4 +1,9 @@
-"""Native controls for local AI applications and inference services."""
+"""Controls configured local inference services and related applications. Discovers
+candidate executables, launches and stops processes through Qt process APIs, checks
+service readiness over local HTTP, and reports output through the shared logger; it
+does not install services or fetch models.
+Entry point: `ServicesPage`; instantiated by `MainWindow` and queried by `BenchmarksPage` for ready endpoints.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 
@@ -511,6 +516,7 @@ class ServicesPage(QWidget):
 
         pids = self._matching_processes(service_id)
         process = self._processes.get(service_id)
+        # Managed children use QProcess; separately discovered matching processes get a graceful signal.
         if process and process.state() != QProcess.ProcessState.NotRunning:
             self._log(f"Sending terminate to {spec['name']} started by Model Cleaver.")
             process.terminate()
@@ -557,6 +563,7 @@ class ServicesPage(QWidget):
         return matches
 
     def stop_all_services(self) -> None:
+        # Restrict bulk stop to the catalog entries named in the confirmation dialog.
         answer = QMessageBox.question(
             self,
             "Stop local AI services?",

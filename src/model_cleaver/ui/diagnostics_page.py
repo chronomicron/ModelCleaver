@@ -1,4 +1,8 @@
-"""In-app diagnostic page with clear next steps."""
+"""In-app presentation of the standard-library environment diagnostics. Refresh calls
+the diagnostics service and renders its report; it does not repair the environment,
+install packages, or start external services.
+Entry point: `DiagnosticsPage`; instantiated by `MainWindow` and delegates checks to `diagnostics.py`.
+Version history: see Git history for this file."""
 
 from collections.abc import Callable
 

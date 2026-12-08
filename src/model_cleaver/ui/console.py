@@ -1,4 +1,9 @@
-"""Scrollable terminal-style output with a durable per-session log file."""
+"""Shared run-output console with elapsed-time status and durable per-session logs. It
+appends messages to an application-data log while keeping view clearing separate from
+log deletion, and exposes the log folder through the desktop environment. Long-running
+work is performed by owning pages, not by the console.
+Entry point: `RunConsole`; instantiated by `MainWindow` and receives log/activity callbacks from pages.
+Version history: see Git history for this file."""
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,6 +83,7 @@ class RunConsole(RivetedFrame):
         timestamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
         line = f"[{timestamp}]  {message}"
         scroll_bar = self.output.verticalScrollBar()
+        # Preserve a reader's position; only auto-follow when they were already at the tail.
         follow_tail = scroll_bar.value() >= scroll_bar.maximum() - 1
         previous_value = scroll_bar.value()
         self.output.appendPlainText(line)

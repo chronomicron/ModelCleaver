@@ -1,4 +1,9 @@
-"""Launch reproducible speed and fixed-task benchmark runs."""
+"""Benchmark setup and execution UI for llama-bench speed runs and fixed quality tasks
+against a running local chat endpoint. Uses Qt process APIs for asynchronous output,
+stop handling, and run-record/log files under application data; it does not download
+models or change their weights. GPU selection is supplied by the Hardware page.
+Entry point: `BenchmarksPage`; instantiated by `MainWindow` and supplied selected GPU IDs and service candidates.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 
@@ -360,6 +365,7 @@ class BenchmarksPage(QWidget):
         if self._log_message:
             self._log_message(f"Benchmark command: {shlex.join([program, *arguments])}")
             self._log_message(f"Benchmark record: {self._record_path}")
+        # Create the provenance record before starting so an interrupted run still has its configuration.
         process.start()
         return True
 

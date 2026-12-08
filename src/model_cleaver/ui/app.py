@@ -1,4 +1,8 @@
-"""Qt application entry point."""
+"""Creates and runs the PySide6 desktop application. Applies the shared theme and
+application icon, then delegates window composition and profile lifecycle to
+MainWindow; GUI imports are intentionally isolated from the diagnostic CLI path.
+Entry point: `run()`; called lazily by the CLI after GUI dependencies are requested.
+Version history: see Git history for this file."""
 
 from pathlib import Path
 

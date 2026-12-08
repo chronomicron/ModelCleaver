@@ -1,4 +1,8 @@
-"""Local model discovery and editable search-folder management."""
+"""Local model-folder and artifact inventory UI. Scans run through a Qt worker pool and
+model_discovery.py, then update profile metadata; the page never downloads, opens, or
+rewrites model artifacts.
+Entry point: `ModelsPage`; instantiated by `MainWindow` and delegates filesystem recognition to `model_discovery.py`.
+Version history: see Git history for this file."""
 
 from datetime import datetime, timezone
 
@@ -57,7 +61,8 @@ class _ScanWorker(QRunnable):
     def run(self) -> None:
         try:
             self.signals.finished.emit(scan_model_paths(self.paths), "")
-        except Exception as exc:  # surfaced in the page instead of freezing or crashing the UI
+        # Surface scan failures on the page; worker exceptions cannot be allowed to kill the GUI thread.
+        except Exception as exc:
             self.signals.finished.emit([], str(exc))
 
 

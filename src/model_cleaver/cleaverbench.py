@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""cleaverbench prototype: generated, verifiable probes + paired statistics.
-
-Stdlib only. Ground truth is computed locally; scoring is code, never an LLM.
-WARNING: code probes run model-written code in a subprocess with a timeout only.
-Use a real sandbox (container / seccomp / rlimits) before running untrusted models.
-
-  python3 cleaverbench.py demo
-  python3 cleaverbench.py run --url http://127.0.0.1:19001/v1/chat/completions --out run.json
-  python3 cleaverbench.py compare ref.json cand.json
-"""
+"""Standalone, standard-library benchmark prototype for generated task probes, local
+scoring, and paired summaries. The run command calls an OpenAI-compatible HTTP chat
+endpoint and writes JSON results; code-task scoring executes model-provided Python
+in a subprocess with a timeout, which is not a security sandbox and must not be used
+for untrusted model output. Demo mode uses scripted mock responses and no model
+service.
+Entry point: `main()` for the standalone `demo`, `run`, and `compare` CLI commands.
+Version history: see Git history for this file."""
 from __future__ import annotations
 import argparse, json, math, random, re, subprocess, sys, time, urllib.request
 from dataclasses import dataclass, field

@@ -1,4 +1,8 @@
-"""Local model artifact discovery; no downloads are performed."""
+"""Recognizes and lists local model-weight artifacts in user-selected or conventional
+folders. Uses filesystem metadata and filename heuristics only: it does not download,
+open, convert, or modify model contents.
+Entry points: `common_model_paths()` and `scan_model_paths()`; used by the Models page and profile migration.
+Version history: see Git history for this file."""
 
 from __future__ import annotations
 
