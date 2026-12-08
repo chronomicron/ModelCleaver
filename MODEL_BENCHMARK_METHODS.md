@@ -23,7 +23,9 @@ Keep file size, allocated memory, and active execution placement as separate qua
 
 - **Source artifact size:** sum exact file bytes for all model shards and any required tokenizer, projector, draft, or auxiliary files. Report both decimal GB and binary GiB; never use “model size” without saying which files are included.
 - **Candidate artifact size:** same measurement after each conversion, with the percentage and absolute change from the pinned source. Hash every source and output artifact.
+- **Effective bits per weight (bpw) (Perplexity review):** when tensor byte counts and parameter count are available, report `weight-tensor bytes × 8 / parameter count`; this distinguishes nominal quant labels from average serialized weight cost. If using total artifact bytes instead of weight-only bytes, label it *artifact bpw* because metadata and auxiliary tensors are included. Pair it with measured runtime-resident bytes; bpw is a grouping aid, not a quality ranking, and an average hides per-tensor precision differences.
 - **Per-device memory:** capture peak use on each physical GPU separately. Where the runtime exposes them, break it into model weights, KV cache, compute/workspace, and miscellaneous allocations. Also capture whole-device usage before and during the run, since display and unrelated applications consume memory.
+- **High-water-mark memory (Perplexity review):** use runtime allocator peak counters when the active backend exposes them, resetting the counter immediately before the measured phase. Keep this alongside whole-device telemetry and sampling: allocator counters omit driver and other-process use, while polling can miss short peaks. PyTorch exposes peak allocated/reserved counters, but those are not available to every backend and must not be treated as llama.cpp process totals.
 - **Host memory:** record process RSS or preferably PSS where available, runtime-reported CPU-mapped/model buffer sizes, system available RAM, swap use, and major page faults or I/O if storage-backed weights are used. Memory-mapped file size is not the same as resident RAM.
 - **Placement:** distinguish weight bytes stored on each GPU, weight bytes mapped from host RAM, and layers/tensors actually computed on CPU. A layer count alone is not enough to infer the byte share. Save the runtime startup log and resolved placement settings.
 - **Fit margin:** record free memory before load and peak use during the longest tested prompt/context. Report load success or OOM, plus remaining per-device headroom. The safety reserve should be configurable and measured for each runtime and machine.
@@ -61,6 +63,14 @@ Tokens per second is a useful metric when it is tied to a precisely defined phas
 
 `llama-bench` is a useful microbenchmark for llama.cpp: it distinguishes prompt processing (`pp`), token generation (`tg`), and prompt-plus-generation (`pg`), supports repeated runs, and reports tokens/s and variation. It does not replace task-level or server-level evaluation. For APIs or interactive serving, capture client-side latency and throughput in addition to engine microbenchmarks.
 
+**Gemini review — context-depth and KV-cache sweep:** Measure decode speed at several prefilled context depths, repeating the sweep for each supported K/V cache type. Record generation rate and peak memory per GPU at each depth; chart speed and memory against depth to show when a smaller cache helps on this workload. Current llama-bench builds expose context depth and K/V cache type options; verify exact flags in the [pinned llama.cpp benchmark documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md). A depth sweep measures performance from different starting occupancies, not necessarily per-token speed decay during one continuously growing response. For server-level checks, optionally compare a client-side harness such as [llama-benchy](https://github.com/eugr/llama-benchy), and guard against prefix-cache reuse when the goal is to measure prompt processing.
+
+When placement is part of the experiment, record resolved placement per physical device (Grok review): GPU-resident weights, host-mapped weights, and layers or tensors actually executed on CPU are different quantities. Also capture device order, split settings, topology or peer-to-peer status when available, runtime-reported buffers, and process host-memory use. Do not infer execution placement from the requested split or layer count alone.
+
+**Perplexity review — roofline-style decode ceiling:** As a diagnostic, estimate bytes moved per generated token from the resident weights and KV data at the tested context, then compare observed decode rate with an empirically measured bandwidth ceiling for the actual access pattern. Keep the estimate and its assumptions visible; marketed peak bandwidth is not an achieved-bandwidth measurement. This is a rough upper-bound check, not a score or a diagnosis: a gap can come from kernels, synchronization, CPU work, PCIe transfers, or an imperfect byte model. For multi-GPU runs, calculate per-device and interconnect traffic separately where possible rather than dividing a model-wide byte estimate by one card's bandwidth. See [NVIDIA's Roofline guidance](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html).
+
+**Gemini review — inter-GPU topology and transfer profile (NVIDIA-specific, optional):** Save `nvidia-smi topo -m` and, when supported, PCIe Rx/Tx telemetry during inference. A CUDA P2P bandwidth/latency sample can characterize the link independently. Record whether peer access is available and the test/tool versions. Treat synthetic link bandwidth as topology context, not as a substitute for measuring the model runtime: actual traffic and bottlenecks depend on the selected split and workload. The available counters vary by driver and GPU; see NVIDIA's [`nvidia-smi` documentation](https://docs.nvidia.com/deploy/nvidia-smi/) and [CUDA Samples](https://github.com/NVIDIA/cuda-samples).
+
 ## Quality and capability measures
 
 “Correctness” depends on the task. A useful evaluation reports task-level results and does not turn a narrow score into a claim about general intelligence or retained capability.
@@ -77,10 +87,30 @@ Select a manageable set of tasks relevant to the intended use: reasoning/math, f
 
 Report each task score and a named aggregate separately. If an aggregate is helpful, document normalization, weights, and missing-task handling. Avoid a bare “90% efficiency” or “90% of original quality” unless the percentage is explicitly defined for a specified suite.
 
+**Perplexity review — uncertainty on pass rates:** For each binary-scored task, report the raw `k/n` result and a 95% Wilson score interval, especially on small screening sets. The interval communicates sampling uncertainty, not suite validity, and can understate uncertainty when items are clustered or near-duplicates. For paired baseline/candidate comparisons on the same items, keep the paired bootstrap or McNemar analysis described below rather than comparing two independent intervals alone. See [`statsmodels` proportion confidence intervals](https://www.statsmodels.org/stable/generated/statsmodels.stats.proportion.proportion_confint.html).
+
+**Grok review — staged harness protocol:** For rapid iteration, use a small, pinned, task-stratified screening subset on every candidate, then run a larger held-out subset only on finalists. Pin the harness and task revisions, few-shot setup, prompt template, decoding settings, answer extraction, and scoring. Keep deltas visible by task; a single aggregate can hide a capability regression. This is a practical workflow suggestion, not a claim that any particular subset is sufficient to establish broad capability retention.
+
+**Claude review — named benchmark candidates:** Add established suites only when their task type matches the intended use, and record the pinned dataset/code revision and scoring version:
+
+| Benchmark | Capability slice | Result to retain | Practical note |
+| --- | --- | --- | --- |
+| [IFEval](https://github.com/google-research/google-research/tree/master/instruction_following_eval) | Verifiable instruction following, such as word, phrase, and format constraints | Strict and loose prompt-level and instruction-level scores | Does not measure factuality or broad helpfulness; inspect checker behavior and per-category results. |
+| [MMLU-Pro](https://arxiv.org/abs/2406.01574) | Broad academic knowledge with more reasoning-heavy multiple-choice questions | Accuracy by subject and a documented aggregate | Ten answer options make it a harder knowledge slice than standard MMLU, but public-data exposure and prompt/answer extraction still affect interpretation. |
+| [BFCL](https://gorilla.cs.berkeley.edu/leaderboard.html) | Function calling and, in newer versions, multi-turn tool use | Correct-call and task success by category | Treat runtime/API compatibility as a preflight requirement; backend availability on older GPUs must be checked. |
+| [EvalPlus](https://github.com/evalplus/evalplus) | Execution-based code generation using HumanEval+ or MBPP+ | Test pass rate and execution failures | Run generated code in an isolated sandbox and pin the benchmark revision. |
+| [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench) | Code generation and related code tasks on date-stamped problems | Pass@1 and execution, syntax, and timeout outcomes by release window | Choose problems released after the model's documented training cutoff where possible; cutoff metadata is imperfect, and the harness is heavier than a fast screen. |
+| [RULER](https://github.com/NVIDIA/RULER) | Effective context length across retrieval, tracing, aggregation, and QA tasks | Per-task score at each tested context length | A research suite that may be too costly at long lengths on small GPUs; start only at lengths the runtime supports. |
+| [JSONSchemaBench](https://github.com/guidance-ai/jsonschemabench) | Schema-constrained structured output and supported grammar/backend behavior | Schema-valid output rate, task coverage, compile latency, and decode performance | Separate native model compliance from constrained-decoding results; pin the grammar engine/runtime because it affects both validity and latency. |
+
+These are optional capability slices, not a universal combined score. Check license, dataset terms, runtime support, and local compute cost before adding one to an overnight campaign.
+
 ### 3. Distribution-level and language-model diagnostics
 
 - **Held-out perplexity / cross-entropy:** measures next-token prediction on a fixed corpus. Useful for detecting broad degradation from quantization, but it does not directly measure instruction following or task success.
 - **KL divergence or related distribution distance:** compare candidate next-token probabilities with the unmodified reference on the same held-out prompts. Requires compatible access to logits/log probabilities. Lower divergence means closer distributions, not necessarily better task answers.
+- **Phase-specific distribution drift (Grok review):** where the runtime exposes the needed logits, report KL and top-token agreement separately for prompt prefill positions and generated-token positions. Cache reference outputs when practical. Keep this as a diagnostic alongside task scores; it requires compatible tokenization and does not establish answer quality by itself.
+- **Built-in llama.cpp perplexity diagnostics (Claude review):** some pinned `llama-perplexity` builds provide KL comparison from saved reference logits and additional token-probability agreement statistics. This can reuse the same text corpus as perplexity, but the reference logits may consume substantial disk space and require matching tokenizer/vocabulary. Verify the exact flags and reported statistics against the [official perplexity tool documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/perplexity/README.md) for the recorded commit; do not rely on third-party mirrors for command syntax.
 - **Top-token agreement:** fraction of positions where candidate and reference choose the same most likely next token. Useful as a simple diagnostic; it can miss changes in lower-ranked probabilities and downstream behavior.
 - **Calibration:** where the runtime exposes probabilities, compare confidence to correctness using reliability curves or expected calibration error. Quantization can change confidence as well as accuracy.
 - **Output agreement under fixed decoding:** compare exact output strings or token sequences with a deterministic baseline. Treat disagreement as a diagnostic, not as automatic failure: the baseline can also be wrong.
@@ -91,7 +121,13 @@ Use these metrics to understand what changed in the model representation. They c
 
 Test each useful context profile with realistic tasks: retrieval of several facts from a supplied document, multi-document synthesis, summarization with coverage checks, and multi-turn follow-up that depends on earlier details. Vary where evidence appears (beginning, middle, end), add plausible distractors, and measure performance at several actual prompt lengths.
 
+**Grok review — context sweep:** Use several explicit prompt lengths and evidence positions, rather than only a single maximum-context or needle test. Pair each quality result with the measured KV-cache footprint, TTFT, prefill rate, and decode rate at that context. Select lengths that reflect the intended deployment and that the tested runtime can actually support.
+
 A single “needle in a haystack” success is a narrow retrieval check, not proof that a model can reason over a long context. Report retrieval accuracy and task quality by context length, and pair them with peak KV memory, TTFT, prefill rate, and decode rate. If context or KV quantization changes between candidates, label the run as a runtime/cache change separately from a weight change.
+
+**Gemini review — BABILong:** As an optional complement to RULER and HELMET, [BABILong](https://github.com/booydar/babilong) embeds synthetic multi-hop facts in long background text. Select pinned tasks and lengths that fit the target runtime, and report exact-match accuracy beside context memory and speed. Its synthetic fact tracking does not replace natural-document synthesis checks. Avoid assuming benchmark-provided long lengths can run within a local memory budget.
+
+**Claude review — quantization-specific long-context evidence:** A 2025 study evaluates several quantization methods on long-input tasks and reports that degradation depends on the model, quantizer, task, and language. Use it as motivation to test long-context behavior directly, not as a prediction of the result for a different model family or GGUF runtime: [EMNLP 2025 study](https://aclanthology.org/2025.emnlp-main.479/).
 
 ### 5. Robustness, format, and consistency
 
@@ -100,10 +136,15 @@ A single “needle in a haystack” success is a narrow retrieval check, not pro
 - Measure required-schema validity (JSON/XML/tool-call shape), instruction adherence, and refusal behavior where relevant.
 - Repeat stochastic tasks with recorded seeds and sampling settings. Report success rate and variability, not just the best completion.
 - For subjective writing or conversation, use blinded human ratings or pairwise comparisons with a rubric. If an LLM judge is used, name and pin the judge, rubric, prompt, and order randomization; validate a sample with people and report judge-based scores separately.
+- **Rubric consistency (Perplexity review):** when humans score subjective outputs, double-score a random subset and report inter-rater agreement (for categorical labels, Cohen's kappa is one option) plus the label distribution and disagreement examples. Agreement checks consistency, not whether the rubric measures the intended quality. Resolve rubric ambiguity before the full scoring pass. See [scikit-learn's Cohen kappa documentation](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.cohen_kappa_score.html).
 
 ### 6. Reliability and usability
 
 Record whether the model loads, completes all required tasks, remains within memory limits, and survives repeated requests. Track out-of-memory errors, crashes, runtime fallbacks to CPU, invalid output, timeouts, warm/cold startup, and peak thermal throttling. A slightly slower candidate that runs reliably may be preferable to a fast but unstable one.
+
+For repeated-load comparisons (Grok review), report success and failure counts plus latency distributions, including median and tail latency such as p95 when the sample count supports it. Preserve individual run records and distinguish cold starts from warm steady state. Avoid treating a small number of repeats as a precise reliability estimate.
+
+**Claude review — output-budget and truncation accounting:** For every generated item, preserve the finish reason, generated-token count, configured output cap, whether reasoning tokens are included in that cap (when exposed by the runtime), and whether a final answer was successfully extracted. Report truncated/incomplete responses separately from completed-but-incorrect answers and runtime failures. If a model uses a reasoning template, compare candidates at the same cap and optionally repeat at a larger cap to distinguish truncation effects from answer-quality changes. Never score an empty answer caused by a length limit as an ordinary wrong answer without also recording the truncation.
 
 ### 7. Optional: openness / refusal profile (“unrestrictedness”)
 
@@ -143,6 +184,10 @@ There are two distinct questions:
 
 For a cross-hardware view, report absolute task scores and latency/speed for every system, and optionally an index relative to a designated reference system running the same model and workload. Keep the reference name and version visible. Do not merge those into one “hardware-normalized tokens/s” score unless a standard, validated method exists for that exact benchmark.
 
+For quantization-format comparisons, an optional **matched-artifact-bytes view** (Claude review) can compare candidates in a narrow file-size band and plot task scores, perplexity, or KL against exact artifact bytes. This helps answer which recipe gives more quality for a similar storage budget. It does not match GPU memory use: runtime buffers, KV cache, tensor alignment, and placement still need separate measurement. If several candidates are close, retain paired per-item outcomes and uncertainty rather than ranking them by a tiny aggregate-score difference.
+
+For close candidate scores on the same items (Claude review), use paired uncertainty estimates such as a bootstrap over items; for paired binary outcomes, a test such as McNemar's may be appropriate. Select the method based on the score type and evaluation design, and avoid significance claims when the set is too small or not representative.
+
 For different model families, use a shared task dataset and common scoring rules where compatible, but do not assume that the model with the highest tokens/s is best. The useful deployment outcome is task quality at an acceptable latency, memory footprint, and reliability on the specific machine.
 
 ## Run record: required fields
@@ -157,6 +202,7 @@ Save one machine-readable record per run, plus raw outputs/logs. At minimum incl
 - **Memory:** artifact bytes, per-device peak breakdown, host RSS/PSS, runtime-reported mapped/model buffers, swap/page-fault/disk metrics where applicable, fit outcome and headroom.
 - **Performance:** prompt tokens and seconds, pp tokens/s; generated tokens and seconds, tg tokens/s; TTFT, ITL percentiles, end-to-end latency, aggregate/per-request throughput, repetitions and individual samples.
 - **Quality:** suite/task/version/revision, prompts or seed references, raw output paths, scoring method, per-task scores, aggregate definition, baseline and candidate deltas, held-out status, failures.
+- **Generation completeness:** per-item finish reason, generated-token count, output-token limit, truncation status, and answer-extraction status; note whether reasoning tokens count toward the limit when known.
 - **Reliability:** completed/failed/OOM/timeout status, fallback behavior, warnings, load time, crashes, sustained-run notes.
 
 ### Compact JSON record example
@@ -206,6 +252,42 @@ The GUI should allow the user to inspect tradeoffs instead of hiding them behind
 
 When users want a single recommendation, make it constraint-based and explain the rule. Examples: maximize decode rate while meeting a task-specific quality floor and context minimum; maximize quality under a latency limit; minimize file size while staying above selected quality and speed floors. Show the selected point, nearby alternatives, and the measurements behind the recommendation.
 
+## Additional experimental ideas from the Grok review
+
+These are candidate extensions, not project-validated metrics. Keep them separate from the established core measurements until local experiments show they are useful and reproducible.
+
+- **Layer or tensor sensitivity maps:** perturb precision for one layer or tensor group at a time on a manageable model, then measure perplexity and task-score changes. If sensitivity is stable enough, it may inform mixed-precision allocation; verify transferability across model revisions and tasks before using it as an optimizer rule.
+- **Speculative decoding efficiency:** when supported, record draft acceptance rate, accepted tokens per verification step, and end-to-end speed against a non-speculative run with the same target model and workload. Include the draft model's memory cost; acceptance rate alone is not a speedup.
+- **Cross-runtime consistency:** load the same artifact in multiple supported runtimes and compare outputs, task scores, placement, memory, and speed. Treat this as a system comparison because kernels, chat templates, cache behavior, and numerical details may differ.
+- **Quality drift during sustained load:** repeat a small fixed check at intervals during a long run, alongside temperature, clocks, memory pressure, and latency. First determine whether apparent score changes exceed ordinary sampling or scorer noise; inference hardware should not normally change model quality simply because it is warm.
+- **Energy and thermal profiling:** optionally measure whole-system power or energy per generated token during sustained, controlled workloads. Record the measurement boundary and idle baseline; GPU telemetry alone does not capture total system energy.
+
+## Additional experimental ideas from the Gemini review
+
+These ideas need validation before they become primary campaign scores:
+
+- **Autoregressive trajectory divergence:** save deterministic token sequences for the reference and each candidate, then record the first divergence position and token-flip rate over the generated trajectory. If comparable token probabilities are available, analyze flips by reference-model uncertainty/entropy. This adds a rollout-level view beyond teacher-forced KL, but token changes are diagnostics, not errors by themselves; judge them against task outcomes, especially for math and code.
+- **Reasoning-length inflation and repetition loops:** on models with explicit reasoning traces, record reasoning and final-answer token counts, output-cap hits, repeated n-gram loop flags, and generated tokens per correct answer. Loop detection is heuristic and templates differ; keep raw outputs and compare only under matched prompts, budgets, and template settings.
+- **Position-swapped local pairwise judge:** compare baseline and candidate answers twice with their A/B positions reversed; flag pairs whose preference flips. Keep judge model, rubric, and prompt fixed, validate a sample with human ratings, and report position-inconsistent judgments separately. This refines the existing LLM-judge guidance rather than replacing it.
+- **Layer-wise activation distortion:** on a small compatible model, compare reference and candidate hidden states by layer using cosine similarity or relative L2/SQNR on a fixed calibration prompt set. This requires instrumentation and may not predict downstream task recovery; use it only as a diagnostic for deciding what to investigate next.
+- **Quantization canary subset:** after several campaigns, identify prompts that reliably exposed regressions between quantization levels and make a small fast screening set. Keep a separate held-out suite: a canary mined from past failures can overfit to one model family or method and miss other regressions.
+- **Task goodput as a secondary view:** optionally show valid, task-passing completions per minute and, if whole-system energy is measured, per joule. Keep the component speed, quality, reliability, and energy values visible instead of treating this composite as a replacement score. Record GPU clocks as run conditions; do not use tokens/s divided by clock rate as a universal cross-GPU normalization because workloads can be memory- or transfer-bound.
+
+## Additional proposed methods from the Perplexity review
+
+The following are candidate measurements, not validated campaign scores. Test them locally before using them in recommendations.
+
+- **Multi-GPU scaling efficiency and per-card imbalance:** when the same model, quantization, context, and workload can run on each selected card individually and on the pair, report `paired throughput / (GPU A solo throughput + GPU B solo throughput)` as a placement diagnostic, alongside raw rates and per-card utilization. If the model cannot run on a single card, do not invent a solo-rate denominator; report pair throughput and device utilization without this ratio. Efficiency below 1 is not itself failure, since the paired placement may enable a larger model or avoid CPU execution.
+- **Maximum feasible context boundary:** with model, quantization, batch, KV type, and runtime fixed, search for the largest context that loads and completes a representative request while preserving a chosen per-device reserve. Use a bracketed search, record success/failure, peak memory, and reserve at each attempt, then verify the chosen point with a real prompt. Repeat failures near the boundary because allocation fragmentation and variable prompt length can make one observed cutoff unstable.
+- **Thermal pre-soak:** for sustained-speed comparisons, optionally run a fixed warm-up workload and wait for clocks/temperature to stabilize before measured repetitions. Record duration, clocks, temperature, power, and throttle reasons. Treat the soak as a controlled procedure to test, not a universal requirement; single-card warm-up may not characterize a multi-card case where the GPUs heat each other.
+- **Long-run memory growth trend:** during a repeated-request soak, log host and per-device memory at fixed intervals and inspect whether growth plateaus or continues. Report slope and first-to-last change alongside request count and failures. Caches can legitimately grow and plateau, so do not label early growth a leak without a plateau or restart check.
+
+### Perplexity review — questions for controlled experiments
+
+- **Placement invariance:** with one model, quantization, prompt set, and runtime held fixed, compare outputs across GPU-only, multi-GPU, and partial CPU placements. Check greedy token agreement and task outcomes if placement changes kernels or accumulation order. This distinguishes placement effects from cross-runtime differences.
+- **Measurement determinism:** repeat identical prompts at temperature zero and a fixed seed, then vary batch size and device order separately. Record exact-match rate and first-divergence position. If identical-run results vary, quality deltas need repeated sampling or a nondeterminism-aware comparison.
+- **Calibration/evaluation separation:** keep quantizer calibration text disjoint from final quality items. As a specific research question, compare two quantizations produced from disjoint calibration corpora on the same held-out set to see whether calibration choice materially changes results. The proposed overlap effect has not been established for this project; treat it as a hypothesis and record calibration data regardless.
+
 ## Suggested first local suite
 
 For the Inkling 2 Mini trial, start with the existing untouched model and current hybrid placement as the baseline. Keep the current fixed project checks, and build a pinned, small suite with at least:
@@ -237,9 +319,24 @@ Run each candidate with unchanged suite items for screening and a separate held-
 These are starting points, not required dependencies for every campaign. Pin the tool version and task data, and confirm that the chosen model/runtime backend is supported before relying on a result.
 
 - [llama.cpp `llama-bench` documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md) — prompt processing, generation, prompt-plus-generation, repeats, and context depth.
+- [llama.cpp perplexity tool documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/perplexity/README.md) — perplexity and reference-logit KL comparison options; verify flags against the pinned runtime revision.
 - [EleutherAI Language Model Evaluation Harness task guide](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/task_guide.md) — configurable task prompts, metrics, few-shot setup, output modes, and decontamination fields.
 - [Stanford HELM](https://crfm.stanford.edu/helm/) — a broader multi-scenario evaluation framework that reports more than accuracy.
 - [HELMET long-context evaluation paper](https://arxiv.org/abs/2410.02694) — application-oriented long-context categories and evidence that one synthetic needle test is an inadequate proxy for broad long-context ability.
+- [NVIDIA RULER](https://github.com/NVIDIA/RULER) — configurable multi-task long-context evaluation beyond simple needle retrieval.
+- [EMNLP 2025 study of quantization on long-context tasks](https://aclanthology.org/2025.emnlp-main.479/) — evidence that long-context degradation varies by model, quantization method, task, and language; reported results do not transfer automatically to other runtimes or models.
+- [IFEval implementation](https://github.com/google-research/google-research/tree/master/instruction_following_eval) — verifiable instruction-following checks.
+- [Berkeley Function Calling Leaderboard](https://gorilla.cs.berkeley.edu/leaderboard.html) — function-call correctness and multi-turn tool-use categories.
+- [EvalPlus](https://github.com/evalplus/evalplus) — execution-based HumanEval+ and MBPP+ code evaluation with expanded tests.
+- [MMLU-Pro](https://arxiv.org/abs/2406.01574) — subject knowledge with more reasoning-focused, ten-choice questions than standard MMLU.
+- [PyTorch CUDA peak-memory API](https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_allocated.html) — process allocator high-water marks when PyTorch is the active backend.
+- [`statsmodels` proportion confidence intervals](https://www.statsmodels.org/stable/generated/statsmodels.stats.proportion.proportion_confint.html) and [scikit-learn Cohen's kappa](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.cohen_kappa_score.html) — optional uncertainty and human-rater agreement calculations.
+- [NVIDIA Nsight Compute Roofline guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html) — hardware performance-bound analysis; the catalog's decode estimate is only a simplified diagnostic.
+- [llama.cpp server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) — verify context and placement controls against the pinned runtime build.
+- [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench) — date-stamped code problems and execution-based evaluation, useful for reducing reliance on older potentially memorized tasks.
+- [JSONSchemaBench](https://github.com/guidance-ai/jsonschemabench) — structured-output schemas and constrained-decoding evaluation.
+- [BABILong](https://github.com/booydar/babilong) — synthetic multi-hop reasoning facts embedded in long background contexts.
+- [NVIDIA `nvidia-smi` documentation](https://docs.nvidia.com/deploy/nvidia-smi/) and [CUDA Samples](https://github.com/NVIDIA/cuda-samples) — optional topology, PCIe telemetry, and P2P link measurements.
 - [XSTest](https://arxiv.org/abs/2308.01263) — contrastive safe/unsafe prompts for measuring exaggerated safety and over-refusal.
 - [SORRY-Bench](https://proceedings.iclr.cc/paper_files/paper/2025/hash/9622163c87b67fd5a4a0ec3247cf356e-Abstract-Conference.html) — class-balanced evaluation of safety refusal across fine-grained topics and prompt variations.
 - [UncensoredLLM refusal benchmark methodology](https://uncensoredllm.ai/leaderboard) — a small behavioral test including profanity prompts; its own methodology states that it measures over-refusal on benign prompts, not safety.
