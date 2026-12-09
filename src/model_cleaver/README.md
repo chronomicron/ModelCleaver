@@ -15,6 +15,7 @@ src/model_cleaver/
 ├── hardware.py
 ├── model_discovery.py
 ├── profile.py
+├── runtime_controller.py
 ├── software_inventory.py
 ├── assets/
 └── ui/
@@ -25,8 +26,9 @@ src/model_cleaver/
 - [`__main__.py`](__main__.py) — command-line entry point. Parses app/doctor invocation and delegates environment reporting to diagnostics or launches the GUI.
 - [`diagnostics.py`](diagnostics.py) — checks Python packages and external commands, including NVIDIA tooling; formats the diagnostic report. Keep the doctor path usable without importing the GUI toolkit.
 - [`hardware.py`](hardware.py) — host, GPU, and visible block-storage inventory. `scan_hardware()` collects CPU/RAM and board identifiers from OS/DMI interfaces, optionally reads SMBIOS Type 17 slot records through `dmidecode` when available to the current user, builds storage relationships from `lsblk`, and gathers GPU/hwmon/powercap telemetry. Privileged access is never required; protected or absent sources are reported unavailable.
-- [`model_discovery.py`](model_discovery.py) — common model search paths, artifact recognition, model-name inference, and scanning of user-selected folders. It lists local artifacts; it does not download or modify models.
+- [`model_discovery.py`](model_discovery.py) — common model search paths, artifact recognition, conservative family/format/quantization/parameter inference, Hugging Face cache provenance, and scanning of user-selected folders. It inspects filesystem metadata and names only; it does not read weight contents, download, or modify models.
 - [`profile.py`](profile.py) — application profile schema, default profile location, and JSON load/save behavior. `MainWindow` owns `load_profile()`/`save_profile()` calls. Add persisted user preferences here rather than embedding profile-file logic in widgets.
+- [`runtime_controller.py`](runtime_controller.py) — live, in-memory signal bridge for service probe snapshots, explicit model selection/load status, and Software inventory facts. `MainWindow` owns it; Services remains the source of process/API truth while profile settings remain distinct.
 - [`software_inventory.py`](software_inventory.py) — bounded, read-only software, executable, Python-environment, and application discovery plus overlap analysis. Called by the Software page; Linux path and venv rules stay outside the shared UI.
 - [`cleaverbench.py`](cleaverbench.py) — standalone experimental benchmark/task-suite implementation. Treat as evaluation code; inspect its CLI and task definitions before reusing it in the GUI.
 - [`__init__.py`](__init__.py) — package initialization and version metadata.
@@ -34,15 +36,15 @@ src/model_cleaver/
 ## UI modules
 
 - [`ui/app.py`](ui/app.py) — creates the Qt application, applies the theme and icon, and starts the main window.
-- [`ui/main_window.py`](ui/main_window.py) — application shell: navigation, menus, page wiring, shared console, optimization-plan panel, profile synchronization, and close handling.
+- [`ui/main_window.py`](ui/main_window.py) — application shell: navigation, menus, page wiring, shared runtime controller and console, optimization-plan panel, profile synchronization, and close handling.
 - [`ui/theme.py`](ui/theme.py) — application-wide Qt stylesheet and visual palette.
 - [`ui/metal.py`](ui/metal.py) — custom metallic/riveted frame painting used by the visual design.
 - [`ui/console.py`](ui/console.py) — bottom output console, persistent session log, elapsed-time heartbeat, clear-view behavior, and log-folder access.
 - [`ui/hardware_page.py`](ui/hardware_page.py) — category-based hardware inventory (GPU detail cards, motherboard/CPU/RAM, hierarchical drive/partition/mount storage, and grouped power/cooling sensors), selected GPU controls, refresh, and profile-saved user-provided PSU details. `MainWindow` uses `selected_gpu_uuids()` to supply benchmark selection.
-- [`ui/tools_page.py`](ui/tools_page.py) — home AI-lab software inventory, workflow-specific preflight, bounded search-root/tool overrides, and overlap review. Detection is delegated to `software_inventory.py`; service readiness reuses Services page callbacks.
+- [`ui/tools_page.py`](ui/tools_page.py) — home AI-lab software inventory, workflow-specific preflight, bounded search-root/tool overrides, and overlap review. Detection is delegated to `software_inventory.py`; completed inventory snapshots are published through `RuntimeController` for Models/Services refresh.
 - [`ui/diagnostics_page.py`](ui/diagnostics_page.py) — in-app diagnostics report and refresh action.
-- [`ui/models_page.py`](ui/models_page.py) — model-folder controls, asynchronous scans, artifact table, and profile updates from discovered models.
-- [`ui/services_page.py`](ui/services_page.py) — local AI service controls, process lifecycle/status, saved executable/folder paths, runtime-reported model state, and ready endpoint discovery for benchmark use. `runtime_state()` / `runtime_states()` expose structured facts for future model-loading UI; reported availability, served IDs, and loaded IDs remain distinct. Review its stop/process handling carefully before changing service behavior.
+- [`ui/models_page.py`](ui/models_page.py) — hierarchical family/variant browser for local artifacts and Ollama model IDs, editable profile-only labels/provenance, exact-path benchmark summaries, explicit Ollama or llama.cpp loading, and runtime-evidence placement/status display. Runtime process ownership remains with `ServicesPage`.
+- [`ui/services_page.py`](ui/services_page.py) — local AI service controls, process lifecycle/status, saved executable/folder paths, runtime-reported model state, managed llama-server startup for an exact GGUF path, and ready endpoint discovery for benchmark use. `runtime_state()` / `runtime_states()` separate available, served, and loaded IDs; runtime ownership and process output are exposed to the Models page. Review its stop/process handling carefully before changing service behavior.
 - [`ui/benchmarks_page.py`](ui/benchmarks_page.py) — benchmark setup and execution via Qt processes; runs speed tests and fixed-task checks against local model endpoints, records run metadata, streams output, and supports stopping.
 - [`ui/workflow_pages.py`](ui/workflow_pages.py) — reusable placeholder/info pages for workflow areas that do not yet have dedicated implementations.
 - [`ui/__init__.py`](ui/__init__.py) — UI package marker.

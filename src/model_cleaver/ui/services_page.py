@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from model_cleaver.profile import AppProfile
+from model_cleaver.runtime_controller import RuntimeController
 
 
 SERVICE_CATALOG = (
@@ -111,11 +112,19 @@ class ServicesPage(QWidget):
     """Discover/configure local AI services and start or stop them explicitly."""
 
     profile_save_requested = Signal()
+    runtime_output = Signal(str, str, bool)
 
-    def __init__(self, profile: AppProfile, log_message=None) -> None:
+    def __init__(self, profile: AppProfile, log_message=None, runtime_controller: RuntimeController | None = None) -> None:
         super().__init__()
         self.profile = profile
         self._log_message = log_message
+        self.runtime_controller = runtime_controller
+        if self.runtime_controller is not None:
+            self.runtime_controller.register_service_backend(self)
+            self.runtime_controller.runtime_refresh_requested.connect(self._refresh_one_service)
+            self.runtime_controller.model_selection_changed.connect(self._show_model_selection)
+            self.runtime_controller.model_load_state_changed.connect(self._show_model_load_state)
+            self.runtime_controller.software_inventory_changed.connect(self._software_inventory_changed)
         self.service_paths = dict(profile.service_paths)
         for spec in SERVICE_CATALOG:
             self.service_paths.setdefault(spec["id"], self._detected_default_path(spec))
@@ -135,6 +144,12 @@ class ServicesPage(QWidget):
         )
         intro.setWordWrap(True)
         outer.addWidget(intro)
+        self.model_selection_label = QLabel("Models selection: none.")
+        self.model_selection_label.setWordWrap(True)
+        outer.addWidget(self.model_selection_label)
+        self.model_load_label = QLabel("Model load operation: none requested.")
+        self.model_load_label.setWordWrap(True)
+        outer.addWidget(self.model_load_label)
 
         toolbar = QHBoxLayout()
         refresh = QPushButton("Refresh service status")
@@ -252,6 +267,8 @@ class ServicesPage(QWidget):
         if edit and edit.text() != normalized:
             edit.setText(normalized)
         self.profile_save_requested.emit()
+        if self.runtime_controller is not None:
+            self.runtime_controller.publish_runtime_configuration(service_id, normalized)
         self._log(f"Saved {self._spec(service_id)['name']} path: {normalized or '(empty)'}")
         self.refresh_status()
 
@@ -276,6 +293,9 @@ class ServicesPage(QWidget):
         for spec in SERVICE_CATALOG:
             self.service_paths.setdefault(spec["id"], self._detected_default_path(spec))
         self.profile.service_paths = dict(self.service_paths)
+        if self.runtime_controller is not None:
+            for service_id, path in self.service_paths.items():
+                self.runtime_controller.publish_runtime_configuration(service_id, path)
         for service_id, edit in self._path_edits.items():
             edit.setText(self._path_for(service_id))
         self.refresh_status()
@@ -379,19 +399,41 @@ class ServicesPage(QWidget):
             spec["chat_url"].rsplit("/", 1)[0] + "/models" if spec.get("chat_url") else ""
         )
         available_models: list[str] = []
+        available_model_details: list[dict] = []
         served_models: list[str] = []
         loaded_models: list[str] = []
+        loaded_model_details: list[dict] = []
         model_source = "Runtime model endpoint unavailable"
+        available_models_current = False
         if state.startswith("Running") and service_id == "ollama":
             available_payload = self._json_endpoint(spec.get("url", ""))
             if isinstance(available_payload, dict):
+                available_models_current = True
+                model_rows = available_payload.get("models", [])
+                if isinstance(model_rows, list):
+                    available_model_details = [
+                        {key: row[key] for key in ("name", "model", "size", "details", "modified_at") if key in row}
+                        for row in model_rows if isinstance(row, dict)
+                    ]
                 available_models = self._model_names(available_payload, "models", "name", "model")
                 loaded_payload = self._json_endpoint(spec.get("models_url", ""))
                 if isinstance(loaded_payload, dict):
+                    model_rows = loaded_payload.get("models", [])
+                    if isinstance(model_rows, list):
+                        loaded_model_details = [
+                            {key: row[key] for key in ("name", "model", "size", "size_vram", "details") if key in row}
+                            for row in model_rows if isinstance(row, dict)
+                        ]
                     loaded_models = self._model_names(loaded_payload, "models", "name", "model")
                     model_source = "Ollama /api/tags and /api/ps"
                 else:
                     model_source = "Ollama /api/tags; loaded model query unavailable"
+        elif service_id == "ollama":
+            previous = self._runtime_snapshots.get(service_id, {})
+            available_models = list(previous.get("available_models", []))
+            available_model_details = list(previous.get("available_model_details", []))
+            if available_models:
+                model_source = "Last seen from Ollama /api/tags; service is not currently responding"
         elif state.startswith("Running") and models_url:
             payload = self._json_endpoint(models_url)
             if isinstance(payload, dict):
@@ -403,15 +445,105 @@ class ServicesPage(QWidget):
             "state": state,
             "responding": state.startswith("Running · responding"),
             "configured_path": self._path_for(service_id),
+            "managed_by_model_cleaver": self.has_managed_process(service_id),
             "endpoint": endpoint,
             "source": "local health endpoint, managed process/system service state, and configured profile path",
             "available_models": available_models,
+            "available_models_current": available_models_current,
+            "available_model_details": available_model_details,
             "served_models": served_models,
             "loaded_models": loaded_models,
+            "loaded_model_details": loaded_model_details,
             "model_state_source": model_source,
         }
         self._runtime_snapshots[service_id] = snapshot
+        if self.runtime_controller is not None:
+            self.runtime_controller.publish_runtime_state(snapshot)
         return dict(snapshot)
+
+    def _show_model_selection(self, selection: dict) -> None:
+        if not selection:
+            self.model_selection_label.setText("Models selection: none.")
+            return
+        self.model_selection_label.setText(
+            f"Models selection (selection only; not loaded): {selection.get('family', 'Unknown family')} · "
+            f"{selection.get('label', 'Unknown variant')} · runtime preference: {selection.get('runtime_label') or 'not selected'}"
+        )
+
+    def _show_model_load_state(self, state: dict) -> None:
+        status = state.get("status", "idle")
+        message = state.get("message", "No load requested.")
+        runtime = state.get("runtime_id", "")
+        model_id = state.get("model_id", "")
+        details = " · ".join(str(value) for value in (runtime, model_id, message) if value)
+        self.model_load_label.setText(f"Last model load operation ({status}; live state is shown on the service cards): {details}")
+
+    def _software_inventory_changed(self, _inventory: dict) -> None:
+        # Tool discovery is a fact source; service status remains based on live probes.
+        self.refresh_status()
+
+    def _refresh_one_service(self, service_id: str) -> None:
+        try:
+            spec = self._spec(service_id)
+        except StopIteration:
+            return
+        snapshot = self.runtime_state(service_id, refresh=True)
+        self._update_service_card(spec, snapshot)
+
+    def has_managed_process(self, service_id: str) -> bool:
+        process = self._processes.get(service_id)
+        return bool(process and process.state() != QProcess.ProcessState.NotRunning)
+
+    def llama_server_executables(self) -> list[Path]:
+        """Locate configured/PATH llama-server candidates without broad filesystem scans."""
+        configured = Path(self._path_for("bonsai")).expanduser()
+        candidates = [
+            configured if configured.is_file() else configured / "llama-server",
+            configured / "build" / "bin" / "llama-server",
+            configured / "bin" / "llama-server",
+            configured / "llama.cpp" / "build" / "bin" / "llama-server",
+        ]
+        path_command = shutil.which("llama-server")
+        if path_command:
+            candidates.append(Path(path_command))
+        if self.runtime_controller is not None:
+            inventory = self.runtime_controller.software_inventory()
+            for entry in inventory.get("entries", []):
+                if entry.get("tool_id") == "llama-server" and entry.get("status") == "Found" and entry.get("path"):
+                    candidates.append(Path(entry["path"]).expanduser())
+        found = []
+        seen = set()
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                resolved = candidate.resolve()
+                if str(resolved) not in seen:
+                    found.append(resolved)
+                    seen.add(str(resolved))
+        return found
+
+    def llama_server_executable(self) -> Path | None:
+        """Return the first candidate for callers that need a simple readiness check."""
+        return next(iter(self.llama_server_executables()), None)
+
+    def start_llama_server_for_model(self, model_path: str, executable_path: str = "", alias: str = "") -> tuple[bool, str]:
+        """Start a managed llama-server for one exact local GGUF artifact."""
+        path = Path(model_path).expanduser()
+        if not path.is_file() or path.suffix.lower() != ".gguf":
+            return False, "llama.cpp direct loading requires an existing .gguf file."
+        if self._service_state(self._spec("bonsai")).startswith("Running"):
+            return False, "The llama.cpp endpoint is already running; resolve its current runtime before loading another artifact."
+        executable = Path(executable_path).expanduser() if executable_path else self.llama_server_executable()
+        if executable and (not executable.is_file() or not os.access(executable, os.X_OK)):
+            return False, f"Selected llama-server executable is unavailable or not executable: {executable}"
+        if executable is None:
+            return False, "No executable llama-server was found in the configured Bonsai/llama.cpp folder or PATH."
+        self._launch_process(
+            "bonsai",
+            str(executable),
+            ["--model", str(path.resolve()), "--alias", alias or path.stem, "--host", "127.0.0.1", "--port", "8081"],
+            str(executable.parent),
+        )
+        return True, f"Started managed llama-server with exact artifact {path.resolve()}."
 
     def runtime_states(self, refresh: bool = False) -> list[dict]:
         """Return the current structured state for all configured catalog services."""
@@ -449,39 +581,42 @@ class ServicesPage(QWidget):
     def refresh_status(self) -> None:
         for spec in SERVICE_CATALOG:
             snapshot = self.runtime_state(spec["id"], refresh=True)
-            status = snapshot["state"]
-            self._status_labels[spec["id"]].setText(status)
-            model_groups = []
-            if snapshot["loaded_models"]:
-                model_groups.append("Loaded: " + ", ".join(snapshot["loaded_models"]))
-            elif snapshot["served_models"]:
-                model_groups.append("Served by runtime: " + ", ".join(snapshot["served_models"]))
-            if snapshot["available_models"]:
-                model_groups.append("Available locally: " + ", ".join(snapshot["available_models"]))
-            model_text = " · ".join(model_groups) if model_groups else snapshot["model_state_source"]
-            runtime_text = f"Endpoint: {snapshot['endpoint'] or 'not exposed'} · {model_text}"
-            self._runtime_labels[spec["id"]].setText(runtime_text)
-            self._runtime_labels[spec["id"]].setToolTip(
-                f"Source: {snapshot['source']}\nModel-state source: {snapshot['model_state_source']}"
-            )
-            if status.startswith("Running"):
-                color = "#58e39a"
-                light_hint = "Running"
-            elif status.startswith("Starting"):
-                color = "#f3b466"
-                light_hint = "Starting"
-            elif status.startswith(("Stopped", "Installed")):
-                color = "#626e72"
-                light_hint = "Stopped"
-            else:
-                color = "#e5a54e"
-                light_hint = "Needs setup or detection"
-            light = self._status_lights[spec["id"]]
-            light.setStyleSheet(f"color: {color}; font-size: 15pt;")
-            light.setToolTip(light_hint)
-            start, stop = self._action_buttons[spec["id"]]
-            start.setEnabled(not status.startswith("Running") and not status.startswith("Starting"))
-            stop.setEnabled(status.startswith("Running") or status.startswith("Starting"))
+            self._update_service_card(spec, snapshot)
+
+    def _update_service_card(self, spec: dict, snapshot: dict) -> None:
+        status = snapshot["state"]
+        self._status_labels[spec["id"]].setText(status)
+        model_groups = []
+        if snapshot["loaded_models"]:
+            model_groups.append("Loaded: " + ", ".join(snapshot["loaded_models"]))
+        elif snapshot["served_models"]:
+            model_groups.append("Served by runtime: " + ", ".join(snapshot["served_models"]))
+        if snapshot["available_models"]:
+            model_groups.append("Available locally: " + ", ".join(snapshot["available_models"]))
+        model_text = " · ".join(model_groups) if model_groups else snapshot["model_state_source"]
+        runtime_text = f"Endpoint: {snapshot['endpoint'] or 'not exposed'} · {model_text}"
+        self._runtime_labels[spec["id"]].setText(runtime_text)
+        self._runtime_labels[spec["id"]].setToolTip(
+            f"Source: {snapshot['source']}\nModel-state source: {snapshot['model_state_source']}"
+        )
+        if status.startswith("Running"):
+            color = "#58e39a"
+            light_hint = "Running"
+        elif status.startswith("Starting"):
+            color = "#f3b466"
+            light_hint = "Starting"
+        elif status.startswith(("Stopped", "Installed")):
+            color = "#626e72"
+            light_hint = "Stopped"
+        else:
+            color = "#e5a54e"
+            light_hint = "Needs setup or detection"
+        light = self._status_lights[spec["id"]]
+        light.setStyleSheet(f"color: {color}; font-size: 15pt;")
+        light.setToolTip(light_hint)
+        start, stop = self._action_buttons[spec["id"]]
+        start.setEnabled(not status.startswith("Running") and not status.startswith("Starting"))
+        stop.setEnabled(status.startswith("Running") or status.startswith("Starting"))
 
     def _launch_process(self, service_id: str, program: str, args: list[str], cwd: str, env: dict[str, str] | None = None) -> None:
         process = QProcess(self)
@@ -514,6 +649,9 @@ class ServicesPage(QWidget):
         data = process.readAllStandardError() if is_error else process.readAllStandardOutput()
         for line in bytes(data).decode(errors="replace").splitlines():
             self._log(f"[{self._spec(service_id)['name']}] {line}")
+            self.runtime_output.emit(service_id, line, is_error)
+            if self.runtime_controller is not None:
+                self.runtime_controller.runtime_output.emit(service_id, line, is_error)
 
     def _process_finished(self, service_id: str, code: int) -> None:
         self._log(f"{self._spec(service_id)['name']} process exited with code {code}.")

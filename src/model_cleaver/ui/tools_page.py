@@ -56,6 +56,7 @@ class ToolsPage(QWidget):
     """Display installed software and evaluate only the selected workflow's needs."""
 
     profile_save_requested = Signal()
+    inventory_changed = Signal(dict)
 
     def __init__(self, profile: AppProfile, log_message=None, service_paths_provider=None, server_candidates_provider=None) -> None:
         super().__init__()
@@ -380,6 +381,7 @@ class ToolsPage(QWidget):
         self._render_overlaps()
         self._update_preflight()
         self._log_scan()
+        self.inventory_changed.emit(dict(self.inventory))
 
     def _render_entries(self) -> None:
         self.entry_items.clear()

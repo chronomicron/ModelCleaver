@@ -1,13 +1,13 @@
 """Application shell that builds navigation, workflow pages, shared console, menus, and
-the optimization-plan panel. Coordinates profile load/save and passes narrow callbacks
-between pages; inventory, scanning, and process execution remain in their owning
-modules. Closing the window stops active benchmark work and saves user settings.
+the optimization-plan panel. Coordinates profile load/save and owns a runtime controller
+that relays probe state and user actions between pages; inventory and process execution
+remain in their owning modules. Closing the window stops active benchmark work and saves user settings.
 Entry point: `MainWindow`; constructed by `ui.app.run()` and coordinates pages, shared state, and profile lifecycle.
 Version history: see Git history for this file."""
 
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QTimer, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QFrame,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from model_cleaver.profile import AppProfile, default_profile_path, load_profile, save_profile
+from model_cleaver.runtime_controller import RuntimeController
 from model_cleaver.ui.console import RunConsole
 from model_cleaver.ui.benchmarks_page import BenchmarksPage
 from model_cleaver.ui.diagnostics_page import DiagnosticsPage
@@ -99,16 +100,17 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.setObjectName("pageStack")
         self.console = RunConsole()
+        self.runtime_controller = RuntimeController()
 
         self.hardware_page = HardwarePage(self.profile)
         self.hardware_page.profile_save_requested.connect(self.save_profile_settings)
-        self.models_page = ModelsPage(self.profile)
+        self.services_page = ServicesPage(self.profile, self.console.write, self.runtime_controller)
+        self.services_page.profile_save_requested.connect(self.save_profile_settings)
+        self.models_page = ModelsPage(self.profile, self.runtime_controller)
         self.models_page.profile_save_requested.connect(self.save_profile_automatically)
         self.models_page.activity_started.connect(self.console.start_activity)
         self.models_page.activity_finished.connect(self.console.stop_activity)
         self.models_page.scan()
-        self.services_page = ServicesPage(self.profile, self.console.write)
-        self.services_page.profile_save_requested.connect(self.save_profile_settings)
         self.tools_page = ToolsPage(
             self.profile,
             self.console.write,
@@ -116,6 +118,7 @@ class MainWindow(QMainWindow):
             self.services_page.benchmark_server_candidates,
         )
         self.tools_page.profile_save_requested.connect(self.save_profile_settings)
+        self.tools_page.inventory_changed.connect(self.runtime_controller.publish_software_inventory)
         self.diagnostics_page = DiagnosticsPage(self.console.write)
         self.benchmarks_page = BenchmarksPage(
             self.profile,
@@ -127,6 +130,7 @@ class MainWindow(QMainWindow):
         )
         self.models_page.activity_finished.connect(lambda _message: self.benchmarks_page.refresh_models())
         self.benchmarks_page.profile_save_requested.connect(self.save_profile_settings)
+        self.runtime_controller.model_load_state_changed.connect(self._model_load_state_changed)
 
         self.page_by_name: dict[str, QWidget] = {
             "Hardware": self.hardware_page,
@@ -405,6 +409,18 @@ class MainWindow(QMainWindow):
             "Long-running optimization workers and automated benchmark orchestration are planned next.",
         )
 
+    def _model_load_state_changed(self, state: dict) -> None:
+        if state.get("status") != "loaded":
+            return
+
+        def refresh_benchmarks() -> None:
+            self.services_page.refresh_status()
+            self.benchmarks_page.refresh_models()
+            self.benchmarks_page.detect_active_server()
+
+        # Let the Models worker publish its final service snapshot before Benchmarks probes endpoints.
+        QTimer.singleShot(0, refresh_benchmarks)
+
     def _sync_profile(self) -> None:
         self.profile.model_search_paths = list(self.models_page.search_paths)
         self.profile.selected_gpu_uuids = self.hardware_page.selected_gpu_uuids()
@@ -468,7 +484,7 @@ class MainWindow(QMainWindow):
         self.profile.model_scan_completed_utc = loaded.model_scan_completed_utc
         self.profile.extra_settings = loaded.extra_settings
         self.profile.service_paths = loaded.service_paths
-        self.models_page.set_search_paths(loaded.model_search_paths)
+        self.models_page.apply_profile(self.profile)
         self.hardware_page.apply_profile(self.profile)
         self.services_page.apply_profile(self.profile)
         self.tools_page.apply_profile(self.profile)

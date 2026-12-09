@@ -43,6 +43,18 @@ class ModelArtifact:
     size_bytes: int
     path: str
     model_name: str = ""
+    family_name: str = ""
+    quantization: str = ""
+    parameter_count: str = ""
+    source: str = ""
+    revision: str = ""
+
+
+_QUANT_SUFFIX = re.compile(
+    r"(?:[-_.](?:IQ\d+_[A-Za-z0-9]+|Q\d+(?:_K)?(?:_[A-Za-z0-9]+)?|F(?:16|32)|BF16|FP16|FP32))$",
+    re.IGNORECASE,
+)
+_PARAMETER_SUFFIX = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?[bB](?![A-Za-z0-9])")
 
 
 def common_model_paths() -> list[Path]:
@@ -86,6 +98,41 @@ def model_name_for_path(path: str | Path) -> str:
             parent = parent.parent
         return parent.name
     return stem
+
+
+def _artifact_metadata(path: Path, model_name: str) -> dict[str, str]:
+    """Infer only filename/cache facts; never open large weight artifacts."""
+    stem = path.stem
+    quantization = ""
+    match = _QUANT_SUFFIX.search(stem)
+    if match:
+        quantization = match.group(0).lstrip("-_.").upper()
+    parameter_match = _PARAMETER_SUFFIX.search(stem)
+    parameter_count = parameter_match.group(0) if parameter_match else ""
+
+    family = model_name
+    if match:
+        family = stem[:match.start()].rstrip("-_.") or model_name
+        family = re.sub(r"[-_.](?:requant(?:ized)?|quant(?:ized)?|original|candidate|experiment)$", "", family, flags=re.I).rstrip("-_.") or model_name
+
+    source = ""
+    revision = ""
+    for parent in path.parents:
+        if parent.name.startswith("models--"):
+            source = "Hugging Face cache · " + parent.name.removeprefix("models--").replace("--", "/")
+            parts = path.parts
+            for index, part in enumerate(parts[:-1]):
+                if part == "snapshots" and index + 1 < len(parts):
+                    revision = parts[index + 1]
+                    break
+            break
+    return {
+        "family_name": family,
+        "quantization": quantization,
+        "parameter_count": parameter_count,
+        "source": source,
+        "revision": revision,
+    }
 
 
 def _is_model_weight(path: Path) -> bool:
@@ -138,6 +185,7 @@ def scan_model_paths(paths: list[str | Path]) -> list[ModelArtifact]:
                         size_bytes,
                         str(path),
                         model_name_for_path(path),
+                        **_artifact_metadata(path, model_name_for_path(path)),
                     )
                 )
     return sorted(artifacts, key=lambda item: (item.name.casefold(), item.path.casefold()))
