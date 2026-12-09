@@ -119,6 +119,8 @@ class MainWindow(QMainWindow):
         )
         self.tools_page.profile_save_requested.connect(self.save_profile_settings)
         self.tools_page.inventory_changed.connect(self.runtime_controller.publish_software_inventory)
+        self.tools_page.manage_service_requested.connect(self._manage_service_from_software)
+        self.tools_page.service_path_override_requested.connect(self._save_service_path_from_software)
         self.diagnostics_page = DiagnosticsPage(self.console.write)
         self.benchmarks_page = BenchmarksPage(
             self.profile,
@@ -377,6 +379,19 @@ class MainWindow(QMainWindow):
         if target not in self.nav_buttons:
             target = "Hardware"
         self.show_page(target)
+
+    def _manage_service_from_software(self, service_id: str) -> None:
+        """Route runtime actions to the existing Services controls."""
+        self.show_page("Services")
+        if service_id == "ollama":
+            self.statusBar().showMessage("Ollama controls and live readiness are on Services.")
+        elif service_id == "bonsai":
+            self.statusBar().showMessage("llama.cpp / Bonsai runtime controls and live readiness are on Services.")
+
+    def _save_service_path_from_software(self, service_id: str, path: str) -> None:
+        """Save a located application folder through the Services path owner."""
+        self.services_page._save_path(service_id, path)
+        self.tools_page.refresh()
 
     def show_page(self, name: str) -> None:
         if name not in self.page_by_name:

@@ -1,15 +1,18 @@
 """Software inventory, bounded discovery, workflow preflight, and overlap review.
 
-The page delegates probing to software_inventory.py, stores only user roots, tool
-overrides, and calibration-data paths in the profile, and sends scan/overlap summaries
-to the shared RunConsole. It does not install software or start a campaign.
+The page delegates probing to software_inventory.py, stores user roots, tool overrides,
+workflow selections, and calibration-data paths in the profile, and sends scan/overlap
+summaries to the shared RunConsole. It delegates application-menu launching to gio and
+routes runtime control to Services; it does not install software or start CLI tools.
 Entry point: `ToolsPage`; instantiated by `MainWindow` with service paths and readiness callbacks.
 Version history: see Git history for this file."""
 
 from pathlib import Path
+import shutil
+import os
 import sys
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QProcess, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
     QTabWidget, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
@@ -28,6 +31,7 @@ WORKFLOWS = (
     "Fixed API task checks",
     "Broad lm-evaluation-harness",
     "Fine-tuning / distillation preparation",
+    "Launch a home-lab application",
 )
 
 
@@ -57,6 +61,8 @@ class ToolsPage(QWidget):
 
     profile_save_requested = Signal()
     inventory_changed = Signal(dict)
+    manage_service_requested = Signal(str)
+    service_path_override_requested = Signal(str, str)
 
     def __init__(self, profile: AppProfile, log_message=None, service_paths_provider=None, server_candidates_provider=None) -> None:
         super().__init__()
@@ -128,14 +134,23 @@ class ToolsPage(QWidget):
         layout.addLayout(preflight)
 
         override_row = QHBoxLayout()
-        self.override_button = QPushButton("Set selected tool override…")
+        self.override_button = QPushButton("Locate executable / folder…")
         self.clear_override_button = QPushButton("Clear selected override")
-        override_note = QLabel("Application/service paths remain managed on Services.")
+        self.select_tool_button = QPushButton("Select for workflow")
+        self.launch_button = QPushButton("Launch / Open")
+        self.manage_service_button = QPushButton("Manage service")
+        override_note = QLabel("Detected paths and profile overrides are identified in entry details. Runtime controls remain on Services.")
         override_note.setWordWrap(True)
         override_row.addWidget(self.override_button)
         override_row.addWidget(self.clear_override_button)
+        override_row.addWidget(self.select_tool_button)
+        override_row.addWidget(self.launch_button)
+        override_row.addWidget(self.manage_service_button)
         override_row.addWidget(override_note, 1)
         layout.addLayout(override_row)
+        self.selected_entry_label = QLabel("Select an inventory entry to see its next action.")
+        self.selected_entry_label.setWordWrap(True)
+        layout.addWidget(self.selected_entry_label)
 
         self.tabs = QTabWidget()
         self.trees: dict[str, QTreeWidget] = {}
@@ -177,6 +192,7 @@ class ToolsPage(QWidget):
         self.root_remove_button.clicked.connect(self.remove_search_root)
         self.refresh_button.clicked.connect(self.refresh)
         self.workflow.currentIndexChanged.connect(self._update_preflight)
+        self.tabs.currentChanged.connect(self._selection_changed)
         self.python_environment.currentIndexChanged.connect(self._save_environment_choice)
         self.calibration_path.editingFinished.connect(self._save_calibration_path)
         self.calibration_browse_button.clicked.connect(self.browse_calibration_data)
@@ -185,9 +201,14 @@ class ToolsPage(QWidget):
         self.overlap_table.itemSelectionChanged.connect(self._select_overlap)
         self.override_button.clicked.connect(self.add_tool_override)
         self.clear_override_button.clicked.connect(self.clear_tool_override)
+        self.select_tool_button.clicked.connect(self.select_for_workflow)
+        self.launch_button.clicked.connect(self.launch_selected)
+        self.manage_service_button.clicked.connect(self.manage_selected_service)
         for tree in self.trees.values():
             tree.itemDoubleClicked.connect(self._activate_inventory_item)
+            tree.itemSelectionChanged.connect(self._selection_changed)
         self._refresh_root_choices()
+        self._selection_changed()
         self.refresh()
 
     def _settings(self) -> dict:
@@ -274,6 +295,72 @@ class ToolsPage(QWidget):
         uncertain = any(entry.get("kind") == "python-environment" and entry.get("status") == "Needs checking" and entry.get("environment_id") == environment_id for entry in self.inventory.get("entries", []))
         return ("Needs checking" if uncertain else "Missing"), None
 
+    def _selected_entry(self) -> dict | None:
+        tree = self.trees.get(self.tabs.tabText(self.tabs.currentIndex()))
+        item = tree.currentItem() if tree else None
+        entry_id = item.data(0, Qt.ItemDataRole.UserRole) if item else ""
+        return self._entry_by_id.get(entry_id)
+
+    def _selection_changed(self) -> None:
+        entry = self._selected_entry()
+        if entry:
+            overridden = entry.get("user_override") or entry.get("source") in {"tool override", "profile service path"}
+            path_kind = "User override" if overridden else "Detected path"
+            path = entry.get("path") or "Not detected"
+            if entry.get("kind") == "desktop-application":
+                next_action = "Launch through desktop service" if entry.get("launchable") else "Locate the executable or use the system application menu"
+            elif entry.get("tool_id") in {"ollama", "bonsai"}:
+                next_action = "Manage runtime state on Services"
+            else:
+                next_action = "Select for the chosen workflow; this does not execute the tool"
+            self.selected_entry_label.setText(f"{entry.get('name')} · {entry.get('status')} · {path_kind}: {path} · Source: {entry.get('source', 'unknown')} · {next_action}")
+        else:
+            self.selected_entry_label.setText("Select an inventory entry to see its next action.")
+        self._update_entry_actions()
+
+    def _update_entry_actions(self) -> None:
+        entry = self._selected_entry()
+        service_apps = {"ollama", "bonsai", "comfyui", "a1111", "hermes", "openclaw", "openwebui"}
+        self.override_button.setEnabled(bool(entry and (entry.get("kind") in {"executable", "script", "desktop-application"} or (entry.get("kind") == "application" and entry.get("tool_id") in service_apps))))
+        self.clear_override_button.setEnabled(bool(entry and entry.get("tool_id") in self._overrides()))
+        self.select_tool_button.setEnabled(bool(entry and entry.get("kind") in {"executable", "script", "python-package"} and entry.get("status") == "Found"))
+        self.launch_button.setEnabled(bool(entry and entry.get("kind") == "desktop-application" and entry.get("launchable")))
+        self.manage_service_button.setEnabled(bool(entry and entry.get("tool_id") in {"ollama", "bonsai"}))
+
+    def select_for_workflow(self) -> None:
+        entry = self._selected_entry()
+        if not entry:
+            return
+        settings = self._settings()
+        selected = settings.get("workflow_tools", {})
+        selected = dict(selected) if isinstance(selected, dict) else {}
+        selected[self.workflow.currentText()] = entry["id"]
+        self._persist_settings(workflow_tools=selected)
+        self.preflight_status.setText(f"Selected {entry['name']} for {self.workflow.currentText()}; preference saved without starting the tool.")
+
+    def launch_selected(self) -> None:
+        entry = self._selected_entry()
+        if not entry or entry.get("kind") != "desktop-application":
+            return
+        # Desktop Exec is untrusted. gio interprets the launcher using desktop rules;
+        # a user override is a validated executable started directly, without a shell.
+        if entry.get("user_override"):
+            program, arguments = entry.get("path", ""), []
+        else:
+            program, arguments = shutil.which("gio") or "", ["launch", entry.get("desktop_entry", "")]
+        process = QProcess(self)
+        process.setProgram(program)
+        process.setArguments(arguments)
+        if not program or not process.startDetached():
+            self.preflight_status.setText("Could not launch this application safely. Check its executable or open it from the system application menu.")
+        elif self._log_message:
+            self._log_message(f"Software launch requested: {entry['name']} via {program} {arguments}")
+
+    def manage_selected_service(self) -> None:
+        entry = self._selected_entry()
+        if entry:
+            self.manage_service_requested.emit(entry.get("tool_id", ""))
+
     def _capability_row(self, label: str, requirement: str, status: str, guidance: str) -> tuple[str, str, str, str]:
         return label, requirement, status, guidance
 
@@ -314,6 +401,9 @@ class ToolsPage(QWidget):
             status, package = self._selected_package_status("lm-eval")
             location = f"Selected environment package path: {package.get('path')}" if package else ""
             rows.append(self._capability_row("lm-evaluation-harness", "Required for selected workflow", status, location + (" Standard/task dependencies are not validated here." if package else "Install only into the selected user-owned virtual environment.")))
+        elif choice == WORKFLOWS[6]:
+            apps = [entry for entry in self.inventory.get("entries", []) if entry.get("kind") == "desktop-application"]
+            rows.append(self._capability_row("Linux application-menu launcher", "Required", "Found" if any(item.get("launchable") for item in apps) else "Missing", "Only valid menu launchers or user-validated executable overrides are launchable; Exec text is delegated to gio, never run by a shell."))
         else:
             for label, ids in (("PyTorch", {"torch"}), ("Transformers", {"transformers"})):
                 module_name = next(iter(ids))
@@ -378,6 +468,7 @@ class ToolsPage(QWidget):
         self.python_environment.setCurrentIndex(index)
         self.python_environment.blockSignals(False)
         self._render_entries()
+        self._update_entry_actions()
         self._render_overlaps()
         self._update_preflight()
         self._log_scan()
@@ -404,6 +495,7 @@ class ToolsPage(QWidget):
             item = QTreeWidgetItem(values)
             item.setData(0, Qt.ItemDataRole.UserRole, entry["id"])
             item.setToolTip(3, entry.get("path", "") or "Not detected")
+            item.setToolTip(1, f"{entry.get('name', '')}\n{entry.get('details', '')}\nSource: {entry.get('source', 'unknown')}\nPath: {entry.get('path') or 'Not detected'}")
             parent.addChild(item)
             self.entry_items[entry["id"]] = item
         for tree in self.trees.values():
@@ -455,15 +547,31 @@ class ToolsPage(QWidget):
             self.preflight_status.setText(f"Inspecting inventory card: {entry_id}")
 
     def add_tool_override(self) -> None:
-        tree = self.trees.get(self.tabs.tabText(self.tabs.currentIndex()))
-        item = tree.currentItem() if tree else None
-        entry_id = item.data(0, Qt.ItemDataRole.UserRole) if item else ""
-        entry = self._entry_by_id.get(entry_id)
-        if not entry or entry.get("kind") not in {"executable", "script"}:
-            self.preflight_status.setText("Select an executable or converter script row before setting a tool override.")
+        entry = self._selected_entry()
+        if not entry:
+            return
+        if entry.get("kind") == "application" and entry.get("tool_id") in {"ollama", "bonsai", "comfyui", "a1111", "hermes", "openclaw", "openwebui"}:
+            folder_services = {"bonsai", "comfyui", "a1111"}
+            if entry["tool_id"] in folder_services:
+                path = QFileDialog.getExistingDirectory(self, f"Locate {entry['name']} installation folder", str(Path.home()))
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, f"Locate {entry['name']} executable or runtime", str(Path.home()))
+                candidate = Path(path).expanduser() if path else None
+                if candidate and (not candidate.is_file() or not os.access(candidate, os.X_OK)):
+                    self.preflight_status.setText("The selected path must be an existing executable file.")
+                    return
+            if path:
+                self.service_path_override_requested.emit(entry["tool_id"], path)
+            return
+        if entry.get("kind") not in {"executable", "script", "desktop-application"}:
+            self.preflight_status.setText("Select a command, application folder, or Linux application-menu entry before locating a path.")
             return
         path, _ = QFileDialog.getOpenFileName(self, f"Choose {entry['name']}", str(Path.home()))
         if not path:
+            return
+        candidate = Path(path).expanduser()
+        if not candidate.is_file() or not candidate.exists() or not os.access(candidate, os.X_OK):
+            self.preflight_status.setText("The selected path must be an existing executable file.")
             return
         overrides = self._overrides()
         overrides[entry["tool_id"]] = path
@@ -471,10 +579,7 @@ class ToolsPage(QWidget):
         self.refresh()
 
     def clear_tool_override(self) -> None:
-        tree = self.trees.get(self.tabs.tabText(self.tabs.currentIndex()))
-        item = tree.currentItem() if tree else None
-        entry_id = item.data(0, Qt.ItemDataRole.UserRole) if item else ""
-        entry = self._entry_by_id.get(entry_id)
+        entry = self._selected_entry()
         if not entry or entry["tool_id"] not in self._overrides():
             return
         overrides = self._overrides()

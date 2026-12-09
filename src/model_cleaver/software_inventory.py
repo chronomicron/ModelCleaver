@@ -15,6 +15,7 @@ from collections import defaultdict
 from pathlib import Path
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -334,6 +335,96 @@ def _hf_hub_cache() -> Path:
     return home / "hub"
 
 
+def _desktop_entries(overrides: dict[str, str] | None = None) -> list[dict]:
+    """Read only immediate Linux application-menu launchers; never execute Exec text."""
+    directories = (Path.home() / ".local/share/applications", Path("/usr/local/share/applications"), Path("/usr/share/applications"))
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for directory in directories:
+        try:
+            files = sorted(directory.glob("*.desktop"))[:600]
+        except OSError:
+            continue
+        for file in files:
+            normalized = _norm(file)
+            if normalized in seen or not file.is_file():
+                continue
+            seen.add(normalized)
+            fields: dict[str, str] = {}
+            section = ""
+            try:
+                for line in file.read_text(errors="replace").splitlines():
+                    line = line.strip()
+                    if line.startswith("[") and line.endswith("]"):
+                        section = line
+                    elif section == "[Desktop Entry]" and "=" in line and not line.startswith(("#", ";")):
+                        key, value = line.split("=", 1)
+                        fields[key] = value
+            except OSError:
+                continue
+            if fields.get("Type") != "Application" or fields.get("Hidden", "false").lower() == "true" or fields.get("NoDisplay", "false").lower() == "true":
+                continue
+            name = fields.get("Name", file.stem).split("[", 1)[0].strip()
+            exec_text = fields.get("Exec", "")
+            try:
+                # Parsing is for display/validation only. Actual launch goes through gio launch.
+                tokens = shlex.split(exec_text, posix=True)
+            except ValueError:
+                tokens = []
+            command = tokens[0] if tokens else ""
+            executable = Path(command).expanduser() if command.startswith("/") else Path(shutil.which(command) or "") if command else Path()
+            executable_path = _norm(executable) if executable.is_file() and os.access(executable, os.X_OK) else ""
+            override = str((overrides or {}).get(f"desktop:{file.stem}", ""))
+            override_path = Path(override).expanduser()
+            valid_override = _norm(override_path) if override_path.is_file() and os.access(override_path, os.X_OK) else ""
+            entries.append({
+                "id": f"desktop:{file.stem}", "tool_id": f"desktop:{file.stem}", "group": "Home AI lab",
+                "category": "Linux application menu", "name": name, "status": "Found" if executable_path or valid_override else "Needs checking",
+                "version": "Not reported", "path": valid_override or executable_path or command or "", "interpreter": "",
+                "details": f"Desktop launcher: {normalized}; Exec target: {command or 'unparseable'}; icon: {fields.get('Icon', 'not provided')}; {fields.get('Comment', 'No launcher description')}. Launch uses the desktop service, not a shell. Arguments and field codes are not executed by discovery.",
+                "source": "Linux .desktop application menu", "kind": "desktop-application",
+                "desktop_entry": normalized, "desktop_exec": exec_text, "desktop_executable": executable_path,
+                "desktop_icon": fields.get("Icon", ""), "desktop_comment": fields.get("Comment", ""),
+                "launchable": bool(valid_override or (executable_path and shutil.which("gio"))),
+                "user_override": bool(valid_override),
+            })
+    return entries
+
+
+def _package_manager_entries() -> list[dict]:
+    """List optional Flatpak/Snap apps with bounded, read-only package-manager queries."""
+    entries = []
+    commands = (
+        ("flatpak", ["flatpak", "list", "--app", "--columns=application,name,version"]),
+        ("snap", ["snap", "list"]),
+    )
+    for manager, command in commands:
+        if not shutil.which(manager):
+            continue
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=2.0, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode != 0:
+            continue
+        lines = result.stdout.splitlines()[1:]
+        for line in lines[:120]:
+            fields = line.split("\t") if manager == "flatpak" else line.split()
+            if not fields or not fields[0]:
+                continue
+            app_id = fields[0]
+            display = fields[1] if manager == "flatpak" and len(fields) > 1 else app_id
+            version = fields[2] if manager == "flatpak" and len(fields) > 2 else (fields[1] if len(fields) > 1 else "Not reported")
+            entries.append({
+                "id": f"{manager}:{app_id}", "tool_id": f"{manager}:{app_id}", "group": "Home AI lab",
+                "category": "Flatpak / Snap packages", "name": display, "status": "Needs checking",
+                "version": version, "path": app_id, "interpreter": "",
+                "details": f"Listed by read-only {manager} query. Application entry/executable availability is not verified; use its desktop-menu entry when present.",
+                "source": f"{manager} list", "kind": "application",
+            })
+    return entries
+
+
 def scan_software(
     search_roots: list[str] | None = None,
     service_paths: dict[str, str] | None = None,
@@ -381,6 +472,8 @@ def scan_software(
 
     environments, package_entries = _python_inventory(roots)
     entries.extend(package_entries)
+    entries.extend(_desktop_entries(overrides))
+    entries.extend(_package_manager_entries())
 
     for app_id, display, group, category, service_id, path_kind, markers in APP_SPECS:
         configured = service_paths.get(service_id, "")
