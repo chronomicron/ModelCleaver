@@ -123,8 +123,10 @@ class ServicesPage(QWidget):
         self._processes: dict[str, QProcess] = {}
         self._path_edits: dict[str, QLineEdit] = {}
         self._status_labels: dict[str, QLabel] = {}
+        self._runtime_labels: dict[str, QLabel] = {}
         self._status_lights: dict[str, QLabel] = {}
         self._action_buttons: dict[str, tuple[QPushButton, QPushButton]] = {}
+        self._runtime_snapshots: dict[str, dict] = {}
 
         outer = QVBoxLayout(self)
         intro = QLabel(
@@ -197,6 +199,12 @@ class ServicesPage(QWidget):
         heading.addWidget(light)
         heading.addWidget(status)
         layout.addLayout(heading)
+
+        runtime = QLabel("Runtime details: checking…")
+        runtime.setObjectName("workflowCardText")
+        runtime.setWordWrap(True)
+        self._runtime_labels[spec["id"]] = runtime
+        layout.addWidget(runtime)
 
         description = QLabel(spec["description"])
         description.setObjectName("workflowCardText")
@@ -330,6 +338,85 @@ class ServicesPage(QWidget):
             ready = path.exists()
         return "Installed · stopped" if ready else "Not found · configure path"
 
+    @staticmethod
+    def _json_endpoint(url: str) -> dict | list | None:
+        """Read a local runtime endpoint with a short timeout; never sends a request body."""
+        if not url:
+            return None
+        try:
+            with urlopen(url, timeout=0.25) as response:
+                return json.load(response)
+        except (OSError, URLError, TimeoutError, json.JSONDecodeError, UnicodeError, TypeError):
+            return None
+
+    @staticmethod
+    def _model_names(payload: dict, key: str, *fields: str) -> list[str]:
+        rows = payload.get(key, [])
+        if not isinstance(rows, list):
+            return []
+        names = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            name = next((item.get(field) for field in fields if item.get(field)), None)
+            if name is not None:
+                names.append(str(name))
+        return names
+
+    def runtime_state(self, service_id: str, refresh: bool = False) -> dict:
+        """Return structured local runtime facts for UI consumers such as Models.
+
+        A returned model ID is marked as served or loaded only when the runtime's own
+        endpoint reports it; configured files or an open health endpoint are not treated
+        as proof that a particular model is loaded.
+        """
+        if not refresh and service_id in self._runtime_snapshots:
+            return dict(self._runtime_snapshots[service_id])
+        spec = self._spec(service_id)
+        state = self._service_state(spec)
+        endpoint = spec.get("url", "")
+        models_url = spec.get("models_url") or (
+            spec["chat_url"].rsplit("/", 1)[0] + "/models" if spec.get("chat_url") else ""
+        )
+        available_models: list[str] = []
+        served_models: list[str] = []
+        loaded_models: list[str] = []
+        model_source = "Runtime model endpoint unavailable"
+        if state.startswith("Running") and service_id == "ollama":
+            available_payload = self._json_endpoint(spec.get("url", ""))
+            if isinstance(available_payload, dict):
+                available_models = self._model_names(available_payload, "models", "name", "model")
+                loaded_payload = self._json_endpoint(spec.get("models_url", ""))
+                if isinstance(loaded_payload, dict):
+                    loaded_models = self._model_names(loaded_payload, "models", "name", "model")
+                    model_source = "Ollama /api/tags and /api/ps"
+                else:
+                    model_source = "Ollama /api/tags; loaded model query unavailable"
+        elif state.startswith("Running") and models_url:
+            payload = self._json_endpoint(models_url)
+            if isinstance(payload, dict):
+                served_models = self._model_names(payload, "data", "id")
+                model_source = f"{models_url} response; served model IDs do not establish placement"
+        snapshot = {
+            "service_id": service_id,
+            "name": spec["name"],
+            "state": state,
+            "responding": state.startswith("Running · responding"),
+            "configured_path": self._path_for(service_id),
+            "endpoint": endpoint,
+            "source": "local health endpoint, managed process/system service state, and configured profile path",
+            "available_models": available_models,
+            "served_models": served_models,
+            "loaded_models": loaded_models,
+            "model_state_source": model_source,
+        }
+        self._runtime_snapshots[service_id] = snapshot
+        return dict(snapshot)
+
+    def runtime_states(self, refresh: bool = False) -> list[dict]:
+        """Return the current structured state for all configured catalog services."""
+        return [self.runtime_state(spec["id"], refresh=refresh) for spec in SERVICE_CATALOG]
+
     def benchmark_server_candidates(self) -> list[dict[str, str]]:
         """Return ready local OpenAI-compatible services and their advertised model IDs."""
         candidates: list[dict[str, str]] = []
@@ -361,8 +448,22 @@ class ServicesPage(QWidget):
 
     def refresh_status(self) -> None:
         for spec in SERVICE_CATALOG:
-            status = self._service_state(spec)
+            snapshot = self.runtime_state(spec["id"], refresh=True)
+            status = snapshot["state"]
             self._status_labels[spec["id"]].setText(status)
+            model_groups = []
+            if snapshot["loaded_models"]:
+                model_groups.append("Loaded: " + ", ".join(snapshot["loaded_models"]))
+            elif snapshot["served_models"]:
+                model_groups.append("Served by runtime: " + ", ".join(snapshot["served_models"]))
+            if snapshot["available_models"]:
+                model_groups.append("Available locally: " + ", ".join(snapshot["available_models"]))
+            model_text = " · ".join(model_groups) if model_groups else snapshot["model_state_source"]
+            runtime_text = f"Endpoint: {snapshot['endpoint'] or 'not exposed'} · {model_text}"
+            self._runtime_labels[spec["id"]].setText(runtime_text)
+            self._runtime_labels[spec["id"]].setToolTip(
+                f"Source: {snapshot['source']}\nModel-state source: {snapshot['model_state_source']}"
+            )
             if status.startswith("Running"):
                 color = "#58e39a"
                 light_hint = "Running"

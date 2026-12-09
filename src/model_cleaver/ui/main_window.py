@@ -107,9 +107,15 @@ class MainWindow(QMainWindow):
         self.models_page.activity_started.connect(self.console.start_activity)
         self.models_page.activity_finished.connect(self.console.stop_activity)
         self.models_page.scan()
-        self.tools_page = ToolsPage()
         self.services_page = ServicesPage(self.profile, self.console.write)
         self.services_page.profile_save_requested.connect(self.save_profile_settings)
+        self.tools_page = ToolsPage(
+            self.profile,
+            self.console.write,
+            lambda: self.services_page.service_paths,
+            self.services_page.benchmark_server_candidates,
+        )
+        self.tools_page.profile_save_requested.connect(self.save_profile_settings)
         self.diagnostics_page = DiagnosticsPage(self.console.write)
         self.benchmarks_page = BenchmarksPage(
             self.profile,
@@ -353,6 +359,9 @@ class MainWindow(QMainWindow):
         refresh_models = QAction("Scan for models", self)
         refresh_models.triggered.connect(self.models_page.scan)
         tools_menu.addAction(refresh_models)
+        refresh_software = QAction("Scan software inventory", self)
+        refresh_software.triggered.connect(self.tools_page.refresh)
+        tools_menu.addAction(refresh_software)
 
         about = QAction("About Model Cleaver", self)
         about.triggered.connect(self.show_about)
@@ -372,7 +381,7 @@ class MainWindow(QMainWindow):
         self.page_heading.setText(name if name != "Software" else "Software and Tools")
         descriptions = {
             "Hardware": "Detected devices and system resources available for this session.",
-            "Software": "Detected runtimes, packages, versions, and installation paths.",
+            "Software": "Inventory the home AI lab and check software readiness for a selected workflow.",
             "Models": "Find local model files and manage the folders included in discovery.",
             "Quantization": "Compare model formats and plan quality-preserving footprint reductions.",
             "Placement": "Plan GPU, CPU, and memory placement for the selected topology.",
@@ -462,6 +471,7 @@ class MainWindow(QMainWindow):
         self.models_page.set_search_paths(loaded.model_search_paths)
         self.hardware_page.apply_profile(self.profile)
         self.services_page.apply_profile(self.profile)
+        self.tools_page.apply_profile(self.profile)
         self.benchmarks_page.apply_profile_settings()
         self._restore_active_page()
         if loaded.window_geometry:
