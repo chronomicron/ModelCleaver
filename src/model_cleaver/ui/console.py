@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths, QTimer, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtGui import QColor, QDesktopServices, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -80,13 +80,49 @@ class RunConsole(RivetedFrame):
         layout.addLayout(footer)
 
     def write(self, message: str) -> None:
+        self._write_line(message)
+
+    def write_status(self, message: str) -> None:
+        """Append a green, explicitly labeled normal/healthy state transition."""
+        char_format = QTextCharFormat()
+        char_format.setForeground(QColor("#77d68b"))
+        self._write_line(f"[STATUS] {message}", char_format)
+
+    def write_info(self, message: str) -> None:
+        """Append a neutral, labeled diagnostic note."""
+        self._write_line(f"[INFO] {message}")
+
+    def write_warning(self, message: str) -> None:
+        """Append a timestamped yellow warning to both view and plain-text log."""
+        char_format = QTextCharFormat()
+        char_format.setForeground(QColor("#f3cf68"))
+        self._write_line(f"[WARNING] {message}", char_format)
+
+    def write_error(self, message: str) -> None:
+        """Append a red line for an explicit failure, not a performance suspicion."""
+        char_format = QTextCharFormat()
+        char_format.setForeground(QColor("#f07872"))
+        self._write_line(f"[ERROR] {message}", char_format)
+
+    def _write_line(self, message: str, char_format: QTextCharFormat | None = None) -> None:
         timestamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
         line = f"[{timestamp}]  {message}"
         scroll_bar = self.output.verticalScrollBar()
         # Preserve a reader's position; only auto-follow when they were already at the tail.
         follow_tail = scroll_bar.value() >= scroll_bar.maximum() - 1
         previous_value = scroll_bar.value()
-        self.output.appendPlainText(line)
+        cursor = self.output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        normal_format = QTextCharFormat()
+        normal_format.setForeground(QColor("#c5dad5"))
+        cursor.setCharFormat(normal_format)
+        if self.output.document().characterCount() > 1:
+            cursor.insertBlock()
+        cursor.insertText(line, char_format if char_format is not None else normal_format)
+        # Reset the insertion format so normal messages after a warning return
+        # to the terminal palette instead of inheriting the warning color.
+        cursor.setCharFormat(normal_format)
+        self.output.setTextCursor(cursor)
         self._log_file.write(line + "\n")
         self._log_file.flush()
         if follow_tail:
@@ -104,12 +140,18 @@ class RunConsole(RivetedFrame):
         self.state_label.setText("●  RUNNING")
         self.heartbeat_label.setText("Heartbeat · 00:00")
         self._heartbeat_timer.start()
-        self.write(f"Started: {label}")
+        self.write_status(f"Started: {label}")
 
     def stop_activity(self, message: str = "Activity complete.") -> None:
         if self._heartbeat_timer.isActive():
             self._heartbeat_timer.stop()
-        self.write(message)
+        lowered = message.casefold()
+        if any(marker in lowered for marker in ("failed", "failure", "error")):
+            self.write_error(message)
+        elif any(marker in lowered for marker in ("stopped", "interrupted")):
+            self.write_info(message)
+        else:
+            self.write_status(message)
         self._activity = ""
         self.state_label.setText("●  READY")
         self.heartbeat_label.setText("Heartbeat idle")

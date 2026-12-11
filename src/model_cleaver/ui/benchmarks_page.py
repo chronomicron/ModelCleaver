@@ -36,6 +36,26 @@ from PySide6.QtWidgets import (
 from model_cleaver.profile import AppProfile
 
 
+def _cpu_thermal_throttle_counters() -> dict[str, int]:
+    """Read Linux's explicit CPU thermal-throttle event counters when exposed."""
+    counters: dict[str, int] = {}
+    root = Path("/sys/devices/system/cpu")
+    try:
+        paths = list(root.glob("cpu[0-9]*/thermal_throttle/*_throttle_count"))
+    except OSError:
+        return counters
+    for path in paths:
+        if path.name not in {"core_throttle_count", "package_throttle_count"}:
+            continue
+        try:
+            value = int(path.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if value >= 0:
+            counters[str(path)] = value
+    return counters
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -45,10 +65,12 @@ class BenchmarksPage(QWidget):
 
     profile_save_requested = Signal()
 
-    def __init__(self, profile: AppProfile, log_message, activity_started, activity_finished, selected_gpu_uuids, server_candidates=None) -> None:
+    def __init__(self, profile: AppProfile, log_message, activity_started, activity_finished, selected_gpu_uuids, server_candidates=None, warning_message=None, info_message=None) -> None:
         super().__init__()
         self.profile = profile
         self._log_message = log_message
+        self._warning_message = warning_message or log_message
+        self._info_message = info_message or log_message
         self._activity_started = activity_started
         self._activity_finished = activity_finished
         self._selected_gpu_uuids = selected_gpu_uuids
@@ -61,6 +83,14 @@ class BenchmarksPage(QWidget):
         self._record: dict = {}
         self._activity_label = ""
         self._stop_requested = False
+        self._cpu_throttle_timer = QTimer(self)
+        self._cpu_throttle_timer.setInterval(2000)
+        self._cpu_throttle_timer.timeout.connect(self._sample_cpu_thermal_throttle)
+        self._cpu_throttle_previous: dict[str, int] = {}
+        self._cpu_throttle_increase_samples = 0
+        self._cpu_throttle_clear_samples = 0
+        self._cpu_throttle_warning_active = False
+        self._cpu_throttle_unavailable_reported = False
 
         settings = profile.extra_settings.get("benchmark_settings", {})
         if not isinstance(settings, dict):
@@ -354,6 +384,7 @@ class BenchmarksPage(QWidget):
             process.setProcessEnvironment(env)
         process.readyReadStandardOutput.connect(lambda p=process: self._read_output(p, False))
         process.readyReadStandardError.connect(lambda p=process: self._read_output(p, True))
+        process.started.connect(lambda p=process: self._start_cpu_thermal_monitor(p))
         process.finished.connect(lambda code, status, p=process: self._process_finished(p, code, status))
         process.errorOccurred.connect(lambda error, p=process: self._process_error(p, error))
         self._process = process
@@ -368,6 +399,68 @@ class BenchmarksPage(QWidget):
         # Create the provenance record before starting so an interrupted run still has its configuration.
         process.start()
         return True
+
+    def _start_cpu_thermal_monitor(self, process: QProcess) -> None:
+        if process is not self._process:
+            return
+        self._stop_cpu_thermal_monitor()
+        counters = _cpu_thermal_throttle_counters()
+        self._cpu_throttle_previous = counters
+        self._cpu_throttle_increase_samples = 0
+        self._cpu_throttle_clear_samples = 0
+        self._cpu_throttle_warning_active = False
+        self._cpu_throttle_unavailable_reported = False
+        if not counters:
+            self._cpu_throttle_unavailable_reported = True
+            if self._info_message:
+                self._info_message(
+                    "CPU pressure warning limits: Linux CPU thermal-throttle counters are unavailable, and this benchmark does not collect synchronized CPU saturation plus comparable inference throughput/latency samples. No CPU contention warning will be inferred."
+                )
+            return
+        if self._info_message:
+            self._info_message(
+                "CPU pressure monitoring: reading explicit Linux thermal-throttle counters. CPU saturation versus inference throughput is not currently measured by this benchmark."
+            )
+        self._cpu_throttle_timer.start()
+
+    def _sample_cpu_thermal_throttle(self) -> None:
+        counters = _cpu_thermal_throttle_counters()
+        if not counters:
+            if not self._cpu_throttle_unavailable_reported and self._info_message:
+                self._info_message("Linux CPU thermal-throttle counters became unavailable; thermal state is now unknown.")
+            self._cpu_throttle_unavailable_reported = True
+            return
+        self._cpu_throttle_unavailable_reported = False
+        previous = self._cpu_throttle_previous
+        if not previous or set(counters) != set(previous):
+            self._cpu_throttle_previous = counters
+            self._cpu_throttle_increase_samples = 0
+            self._cpu_throttle_clear_samples = 0
+            return
+        increased = any(counters[path] > previous[path] for path in counters)
+        self._cpu_throttle_previous = counters
+        if increased:
+            self._cpu_throttle_increase_samples += 1
+            self._cpu_throttle_clear_samples = 0
+            if self._cpu_throttle_increase_samples >= 2 and not self._cpu_throttle_warning_active:
+                self._cpu_throttle_warning_active = True
+                if self._warning_message:
+                    self._warning_message(
+                        "CPU thermal throttling detected: Linux core/package throttle counters increased in at least two consecutive 2-second samples. Inference performance may be limited. This is an explicit thermal signal, not a CPU-utilization-only warning."
+                    )
+        else:
+            self._cpu_throttle_increase_samples = 0
+            if self._cpu_throttle_warning_active:
+                self._cpu_throttle_clear_samples += 1
+                if self._cpu_throttle_clear_samples >= 5:
+                    self._cpu_throttle_warning_active = False
+                    self._cpu_throttle_clear_samples = 0
+                    if self._info_message:
+                        self._info_message("CPU thermal-throttle counters remained unchanged for 10 seconds; the warning condition has cleared.")
+
+    def _stop_cpu_thermal_monitor(self) -> None:
+        if self._cpu_throttle_timer.isActive():
+            self._cpu_throttle_timer.stop()
 
     def run_speed_benchmark(self) -> None:
         binary = Path(self.llama_bench_path.text().strip()).expanduser()
@@ -501,6 +594,7 @@ class BenchmarksPage(QWidget):
         self._finish_record(status, exit_code, "" if ok or self._stop_requested else f"Process exit status: {exit_status}")
 
     def _finish_record(self, status: str, exit_code: int | None, error: str) -> None:
+        self._stop_cpu_thermal_monitor()
         self._record["status"] = status
         self._record["finished_utc"] = _utc_now()
         self._record["exit_code"] = exit_code
@@ -521,10 +615,10 @@ class BenchmarksPage(QWidget):
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 pass
         self.status_label.setText(f"{status.replace('_', ' ').capitalize()}.{summary} Run record: {path}")
-        if self._log_message:
-            self._log_message(f"Benchmark {status}. Record saved: {path}")
         if self._activity_finished:
-            self._activity_finished(f"Benchmark {status}.")
+            self._activity_finished(f"Benchmark {status}. Run record saved: {path}{summary}")
+        elif self._log_message:
+            self._log_message(f"Benchmark {status}. Record saved: {path}{summary}")
         process = self._process
         self._process = None
         self._set_running(False)
@@ -549,6 +643,7 @@ class BenchmarksPage(QWidget):
         process = self._process
         if process is None:
             return
+        self._stop_cpu_thermal_monitor()
         self._stop_requested = True
         self._record["status"] = "interrupted_by_app_close"
         self._record["finished_utc"] = _utc_now()

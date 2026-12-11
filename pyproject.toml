@@ -15,6 +15,7 @@ gui = ["PySide6-Essentials>=6.6"]
 
 [project.scripts]
 model-cleaver = "model_cleaver.__main__:main"
+mc-models = "model_cleaver.model_inspector:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

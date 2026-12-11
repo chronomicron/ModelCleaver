@@ -129,6 +129,8 @@ class MainWindow(QMainWindow):
             self.console.stop_activity,
             self.hardware_page.selected_gpu_uuids,
             self.services_page.benchmark_server_candidates,
+            self.console.write_warning,
+            self.console.write_info,
         )
         self.models_page.activity_finished.connect(lambda _message: self.benchmarks_page.refresh_models())
         self.benchmarks_page.profile_save_requested.connect(self.save_profile_settings)
