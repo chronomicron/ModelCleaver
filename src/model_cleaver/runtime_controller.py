@@ -23,6 +23,8 @@ class RuntimeController(QObject):
     model_load_state_changed = Signal(dict)
     software_inventory_changed = Signal(dict)
     runtime_refresh_requested = Signal(str)
+    model_inspector_snapshot_changed = Signal(dict)
+    model_inspector_refresh_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -30,6 +32,7 @@ class RuntimeController(QObject):
         self._model_selection: dict = {}
         self._model_load_state: dict = {"status": "idle", "message": "No load requested."}
         self._software_inventory: dict = {}
+        self._model_inspector_snapshot: dict = {}
         self._service_backend = None
 
     def register_service_backend(self, backend) -> None:
@@ -75,6 +78,18 @@ class RuntimeController(QObject):
 
     def software_inventory(self) -> dict:
         return dict(self._software_inventory)
+
+    def publish_model_inspector_snapshot(self, snapshot: dict) -> None:
+        """Relay the latest read-only process/API placement snapshot from Services."""
+        self._model_inspector_snapshot = dict(snapshot)
+        self.model_inspector_snapshot_changed.emit(dict(snapshot))
+
+    def model_inspector_snapshot(self) -> dict:
+        return dict(self._model_inspector_snapshot)
+
+    def request_model_inspector_refresh(self) -> None:
+        """Ask Services, the snapshot owner, to run one background collection."""
+        self.model_inspector_refresh_requested.emit()
 
     def _backend_call(self, method: str, *args, **kwargs):
         if self._service_backend is None:

@@ -17,10 +17,11 @@ import signal
 import subprocess
 import pwd
 import re
+import time
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, QProcess, QProcessEnvironment, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
@@ -33,11 +34,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from model_cleaver.profile import AppProfile
+from model_cleaver.model_inspector import collect_snapshot
 from model_cleaver.runtime_controller import RuntimeController
 
 
@@ -112,6 +115,26 @@ SERVICE_CATALOG = (
 )
 
 
+class _InspectorSignals(QObject):
+    finished = Signal(object, str)
+
+
+class _InspectorWorker(QRunnable):
+    """Collect one bounded runtime snapshot away from the GUI thread."""
+
+    def __init__(self, previous: dict | None, elapsed: float | None) -> None:
+        super().__init__()
+        self.signals = _InspectorSignals()
+        self.previous = previous
+        self.elapsed = elapsed
+
+    def run(self) -> None:
+        try:
+            self.signals.finished.emit(collect_snapshot(self.previous, self.elapsed), "")
+        except Exception as exc:  # Keep an unavailable inspector from disturbing service controls.
+            self.signals.finished.emit({}, f"{type(exc).__name__}: {exc}")
+
+
 def _bounded_children(directory: Path, *, directories: bool, limit: int) -> list[Path]:
     """Return a stable, capped sample of immediate children without walking recursively."""
     try:
@@ -143,6 +166,7 @@ class ServicesPage(QWidget):
         if self.runtime_controller is not None:
             self.runtime_controller.register_service_backend(self)
             self.runtime_controller.runtime_refresh_requested.connect(self._refresh_one_service)
+            self.runtime_controller.model_inspector_refresh_requested.connect(self.request_inspector_snapshot)
             self.runtime_controller.model_selection_changed.connect(self._show_model_selection)
             self.runtime_controller.model_load_state_changed.connect(self._show_model_load_state)
             self.runtime_controller.software_inventory_changed.connect(self._software_inventory_changed)
@@ -158,6 +182,13 @@ class ServicesPage(QWidget):
         self._action_buttons: dict[str, tuple[QPushButton, QPushButton]] = {}
         self._runtime_snapshots: dict[str, dict] = {}
         self._ollama_model_roots_cache: list[Path] | None = None
+        self._inspector_pool = QThreadPool.globalInstance()
+        self._inspector_worker: _InspectorWorker | None = None
+        self._inspector_pending = False
+        self._inspector_previous: dict | None = None
+        self._inspector_previous_time: float | None = None
+        self._inspector_last_signature = None
+        self._inspector_last_error = ""
 
         outer = QVBoxLayout(self)
         intro = QLabel(
@@ -180,8 +211,17 @@ class ServicesPage(QWidget):
         stop_all = QPushButton("Stop managed services…")
         stop_all.clicked.connect(self.stop_all_services)
         toolbar.addWidget(stop_all)
+        inspect_runtime = QPushButton("Refresh runtime / model placement")
+        inspect_runtime.clicked.connect(self.request_inspector_snapshot)
+        toolbar.addWidget(inspect_runtime)
         toolbar.addStretch(1)
         outer.addLayout(toolbar)
+
+        self.inspector_summary = QPlainTextEdit("Runtime/model instances: inspection pending.")
+        self.inspector_summary.setReadOnly(True)
+        self.inspector_summary.setMaximumHeight(115)
+        self.inspector_summary.setObjectName("workflowCardText")
+        outer.addWidget(self.inspector_summary)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -203,6 +243,159 @@ class ServicesPage(QWidget):
         self._status_timer.setInterval(4000)
         self._status_timer.timeout.connect(self.refresh_status)
         self._status_timer.start()
+        self._inspector_timer = QTimer(self)
+        self._inspector_timer.setInterval(15000)
+        self._inspector_timer.timeout.connect(self.request_inspector_snapshot)
+        self._inspector_timer.start()
+        self.request_inspector_snapshot()
+
+    @staticmethod
+    def _inspector_size(value) -> str:
+        if not isinstance(value, (int, float)):
+            return "unavailable"
+        size = float(value)
+        for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+            if size < 1024 or unit == "TiB":
+                return f"{size:.1f} {unit}"
+            size /= 1024
+
+    def request_inspector_snapshot(self) -> None:
+        """Coalesce timer/manual requests so only one inspector probe runs at a time."""
+        if self._inspector_worker is not None:
+            self._inspector_pending = True
+            return
+        now = time.monotonic()
+        elapsed = now - self._inspector_previous_time if self._inspector_previous_time is not None else None
+        worker = _InspectorWorker(self._inspector_previous, elapsed)
+        self._inspector_worker = worker
+        worker.signals.finished.connect(self._inspector_snapshot_finished)
+        self.inspector_summary.setPlainText("Runtime/model instances: refreshing read-only process and local API snapshot…")
+        self._inspector_pool.start(worker)
+
+    def _inspector_snapshot_finished(self, snapshot: dict, error: str) -> None:
+        self._inspector_worker = None
+        if error:
+            self.inspector_summary.setPlainText(f"Runtime/model instances unavailable: {error}")
+            if error != self._inspector_last_error:
+                self._log(f"Runtime inspector unavailable: {error}")
+            self._inspector_last_error = error
+        else:
+            self._inspector_last_error = ""
+            self._inspector_previous = snapshot.get("_previous", snapshot)
+            self._inspector_previous_time = time.monotonic()
+            self.inspector_summary.setPlainText(self._format_inspector_instances(snapshot))
+            if self.runtime_controller is not None:
+                self.runtime_controller.publish_model_inspector_snapshot(snapshot)
+            signature = json.dumps({
+                "instances": [{key: item.get(key) for key in ("runtime", "pid", "executable_path", "runtime_state", "loaded_models", "placement", "gpu_process_memory")}
+                              for item in snapshot.get("instances", [])],
+                "endpoints": [{key: item.get(key) for key in ("runtime", "endpoint", "loaded_models")}
+                              for item in snapshot.get("endpoints", [])],
+            }, sort_keys=True, default=str)
+            if signature != self._inspector_last_signature:
+                meaningful = self._inspector_transition_summary(snapshot)
+                if meaningful:
+                    self._log(f"Runtime/model state changed: {meaningful}")
+                self._inspector_last_signature = signature
+        if self._inspector_pending:
+            self._inspector_pending = False
+            QTimer.singleShot(0, self.request_inspector_snapshot)
+
+    def _format_inspector_instances(self, snapshot: dict) -> str:
+        """Render compact process facts while keeping each placement category distinct."""
+        lines = ["Detected runtime/model instances (read-only Linux process and local API evidence):"]
+        instances = snapshot.get("instances", [])
+        endpoints = snapshot.get("endpoints", [])
+        if not instances and not any(item.get("loaded_models") for item in endpoints):
+            lines.append("No recognized runtime process or loaded model was reported; placement is unavailable.")
+        for instance in instances:
+            runtime = instance.get("harness_name") or instance.get("runtime", "Runtime")
+            line = f"{runtime} · PID {instance.get('pid', 'unknown')} · {instance.get('runtime_state', 'state unavailable')}"
+            relationship = instance.get("instance_relationship") or {}
+            if relationship.get("type") == "ollama_managed_runner":
+                line += f" · Ollama runner child of PID {relationship.get('parent_pid', 'unknown')}"
+            elif instance.get("model_path_candidate"):
+                line += f" · {instance['model_path_candidate']}"
+            if instance.get("loaded_models"):
+                line += " · model " + ", ".join(str(item.get("model_id") or item.get("name") or "unknown") for item in instance["loaded_models"])
+                if instance.get("runtime") == "ollama":
+                    model_facts = []
+                    for model in instance["loaded_models"]:
+                        details = [str(model.get("processor_placement") or "placement unavailable")]
+                        if isinstance(model.get("size_vram_bytes"), int):
+                            details.append(f"aggregate VRAM {self._inspector_size(model['size_vram_bytes'])}")
+                        if isinstance(model.get("size_bytes"), int):
+                            details.append(f"model size {self._inspector_size(model['size_bytes'])}")
+                        context = (model.get("model_runtime_metadata") or {}).get("context_length", {}).get("value")
+                        if isinstance(context, int):
+                            details.append(f"context {context:,}")
+                        model_facts.append(f"{model.get('model_id') or model.get('name', 'model')}: " + ", ".join(details))
+                    line += " · Ollama /api/ps " + "; ".join(model_facts)
+            mapping = instance.get("endpoint_mapping_confidence")
+            if mapping == "low":
+                line += " · endpoint/PID mapping uncertain"
+            if instance.get("runtime_state_source"):
+                line += f" · state source: {instance['runtime_state_source']} ({instance.get('runtime_state_confidence', 'unknown')} confidence)"
+            placement = instance.get("placement", {})
+            model_buffers = placement.get("model_buffers", []) if isinstance(placement, dict) else []
+            weights = [f"{item.get('device', 'unknown')} {self._inspector_size(item.get('bytes'))}" for item in model_buffers if item.get("buffer_kind", "model") == "model"]
+            context_buffers = placement.get("context_compute_buffers", []) if isinstance(placement, dict) else []
+            contexts = [f"{item.get('buffer_kind', 'context')} {item.get('device', 'unknown')} {self._inspector_size(item.get('bytes'))}" for item in context_buffers]
+            if weights:
+                sources = sorted({f"{item.get('source')} ({item.get('confidence', 'unknown')} confidence)"
+                                  for item in model_buffers if item.get("buffer_kind", "model") == "model" and item.get("source")})
+                line += " · model buffers " + ", ".join(weights) + (f" [source: {', '.join(sources)}]" if sources else "")
+            elif instance.get("runtime") == "llama.cpp":
+                line += " · model buffers unavailable"
+            if contexts:
+                line += " · KV/compute " + ", ".join(contexts)
+            elif instance.get("runtime") == "llama.cpp":
+                line += " · KV/compute unavailable"
+            process_memory = instance.get("gpu_process_memory", {}).get("devices", [])
+            if process_memory:
+                line += " · whole-process GPU VRAM " + ", ".join(
+                    f"GPU {item.get('gpu_index')} {item.get('used_memory_mib')} / {item.get('total_memory_mib')} MiB"
+                    for item in process_memory
+                )
+            lines.append(line)
+        for endpoint in endpoints:
+            if endpoint.get("runtime") != "ollama" or not endpoint.get("loaded_models"):
+                continue
+            mapped_pids = endpoint.get("pids", [])
+            confidence = endpoint.get("mapping_confidence", "unknown")
+            if confidence != "low" and any(
+                instance.get("runtime") == "ollama" and any(
+                    str(loaded.get("model_id") or loaded.get("name") or "") == str(model.get("model_id") or model.get("name") or "")
+                    for loaded in instance.get("loaded_models", []))
+                for instance in instances
+            ):
+                continue
+            note = "endpoint-reported; PID attribution uncertain" if confidence == "low" else f"endpoint-reported; PID candidates {mapped_pids or 'unavailable'}"
+            for model in endpoint["loaded_models"]:
+                vram = model.get("size_vram_bytes")
+                total = model.get("size_bytes")
+                line = f"Ollama · {model.get('model_id') or model.get('name', 'unknown')} · loaded at {model.get('processor_placement') or 'placement unavailable'}"
+                if isinstance(vram, int):
+                    line += f" · aggregate runtime VRAM {self._inspector_size(vram)}"
+                if isinstance(total, int):
+                    line += f" / reported model size {self._inspector_size(total)}"
+                host_estimate = model.get("host_side_remainder_estimate_bytes")
+                if isinstance(host_estimate, (int, float)):
+                    line += f" · host-side remainder estimate {self._inspector_size(host_estimate)} (not CPU-layer evidence)"
+                lines.append(f"{line} · {note}; no per-GPU split inferred")
+        return "\n".join(lines)
+
+    def _inspector_transition_summary(self, snapshot: dict) -> str:
+        models = []
+        for endpoint in snapshot.get("endpoints", []):
+            for model in endpoint.get("loaded_models", []):
+                models.append(f"{endpoint.get('runtime', 'runtime')} {model.get('model_id') or model.get('name', 'model')}")
+        for instance in snapshot.get("instances", []):
+            for model in instance.get("loaded_models", []):
+                item = f"{instance.get('runtime', 'runtime')} {model.get('model_id') or model.get('name', 'model')}"
+                if item not in models:
+                    models.append(item)
+        return "; ".join(models) if models else f"{len(snapshot.get('instances', []))} runtime process(es); loaded-model state unavailable or none reported"
 
     def _path_for(self, service_id: str) -> str:
         spec = self._spec(service_id)

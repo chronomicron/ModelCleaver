@@ -415,6 +415,7 @@ class ModelsPage(QWidget):
         super().__init__()
         self.profile = profile
         self.runtime_controller = runtime_controller
+        self._inspector_snapshot = runtime_controller.model_inspector_snapshot() if runtime_controller else {}
         self._scan_worker: _ScanWorker | None = None
         self._load_worker: _LoadWorker | None = None
         self._scan_pool = QThreadPool.globalInstance()
@@ -572,6 +573,7 @@ class ModelsPage(QWidget):
         if self.runtime_controller is not None:
             self.runtime_controller.runtime_output.connect(self._runtime_output)
             self.runtime_controller.runtime_state_changed.connect(self._runtime_state_changed)
+            self.runtime_controller.model_inspector_snapshot_changed.connect(self._inspector_snapshot_changed)
             self.runtime_controller.runtime_configuration_changed.connect(self._runtime_configuration_changed)
             self.runtime_controller.software_inventory_changed.connect(self._software_inventory_changed)
         self._refresh_locations()
@@ -1024,7 +1026,8 @@ class ModelsPage(QWidget):
             if entry.get("available") or entry.get("manifest_detected"):
                 self._selected_runtime_id = "ollama"
                 self._selected_runtime_label = "Ollama"
-                self._current_model_loaded = entry.get("runtime_id") in runtime_state.get("loaded_models", [])
+                self._current_model_loaded = (entry.get("runtime_id") in runtime_state.get("loaded_models", [])
+                                              or self._inspector_loaded_for_entry(entry))
                 if entry.get("manifest_detected") and not runtime_state.get("responding"):
                     self.runtime_status.setText(f"Ollama · verified local model {entry['runtime_id']}; service will start automatically.")
                 else:
@@ -1042,10 +1045,17 @@ class ModelsPage(QWidget):
                 self._selected_runtime_label = f"llama.cpp · {binary}"
                 runtime_state = self.runtime_controller.runtime_state("bonsai") if self.runtime_controller else {}
                 aliases = {entry["name"], Path(entry["path"]).stem}
-                self._current_model_loaded = any(model in aliases for model in runtime_state.get("served_models", []))
+                self._current_model_loaded = (any(model in aliases for model in runtime_state.get("served_models", []))
+                                              or self._inspector_loaded_for_entry(entry))
                 self.runtime_status.setText(f"llama.cpp · detected executable {binary}; GGUF architecture/backend support is confirmed only by startup.")
             else:
-                self.runtime_status.setText("No usable llama-server was detected in the configured location, PATH, Software inventory, active server, or known ~/.unsloth/llama.cpp paths. The GGUF remains selectable; locate a built executable in Services/Software, then rescan.")
+                if self._inspector_loaded_for_entry(entry):
+                    self._selected_runtime_id = "llama.cpp:active"
+                    self._selected_runtime_label = "llama.cpp · active exact-path match"
+                    self._current_model_loaded = True
+                    self.runtime_status.setText("The inspector found this exact GGUF path in a running llama.cpp process. STOP will ask before stopping its service; starting a replacement still needs a usable server executable.")
+                else:
+                    self.runtime_status.setText("No usable llama-server was detected in the configured location, PATH, Software inventory, active server, or known ~/.unsloth/llama.cpp paths. The GGUF remains selectable; locate a built executable in Services/Software, then rescan.")
         else:
             self.runtime_status.setText(f"No one-click loader is available for {entry.get('format', 'this format')}; artifact remains discoverable.")
 
@@ -1096,6 +1106,50 @@ class ModelsPage(QWidget):
             entry = self._entries[self._selected_key]
             self._set_runtime_choices(entry)
             self._publish_selection(entry)
+
+    def _inspector_snapshot_changed(self, snapshot: dict) -> None:
+        """Refresh selected model status from the same structured inspector data as Services."""
+        self._inspector_snapshot = snapshot
+        entry = self._entries.get(self._selected_key)
+        if entry:
+            self._set_runtime_choices(entry)
+            self._update_placement(entry)
+
+    @staticmethod
+    def _same_artifact_path(left: str, right: str) -> bool:
+        if not left or not right:
+            return False
+        try:
+            return Path(left).expanduser().resolve(strict=False) == Path(right).expanduser().resolve(strict=False)
+        except OSError:
+            return os.path.abspath(os.path.expanduser(left)) == os.path.abspath(os.path.expanduser(right))
+
+    def _inspector_matches_for_entry(self, entry: dict) -> tuple[list[dict], list[dict]]:
+        """Return exact PID-instance and endpoint model matches; never match by family substring."""
+        snapshot = self._inspector_snapshot or {}
+        instances = []
+        endpoint_models = []
+        if entry.get("kind") == "ollama":
+            exact_id = str(entry.get("runtime_id") or "")
+            if exact_id:
+                instances = [instance for instance in snapshot.get("instances", [])
+                             if instance.get("runtime") == "ollama" and any(
+                                 str(model.get("model_id") or model.get("name") or "") == exact_id
+                                 for model in instance.get("loaded_models", []))]
+                endpoint_models = [(endpoint, model) for endpoint in snapshot.get("endpoints", [])
+                                   if endpoint.get("runtime") == "ollama"
+                                   for model in endpoint.get("loaded_models", [])
+                                   if str(model.get("model_id") or model.get("name") or "") == exact_id]
+        elif entry.get("kind") == "file" and entry.get("format") == "GGUF":
+            path = str(entry.get("path") or "")
+            instances = [instance for instance in snapshot.get("instances", [])
+                         if instance.get("runtime") == "llama.cpp"
+                         and self._same_artifact_path(str(instance.get("model_path_candidate") or ""), path)]
+        return instances, endpoint_models
+
+    def _inspector_loaded_for_entry(self, entry: dict) -> bool:
+        instances, endpoint_models = self._inspector_matches_for_entry(entry)
+        return bool(instances or endpoint_models)
 
     def _runtime_configuration_changed(self, _service_id: str, _path: str) -> None:
         self._schedule_launch_plan_inspection()
@@ -1165,7 +1219,7 @@ class ModelsPage(QWidget):
                     self.load_status.setText("Saved plan model ID does not match the selected exact Ollama variant; reinspection is required.")
                     self._schedule_launch_plan_inspection()
                     return
-                actually_loaded = model_id in state.get("loaded_models", [])
+                actually_loaded = model_id in state.get("loaded_models", []) or self._inspector_loaded_for_entry(entry)
                 if requested_unload and not actually_loaded:
                     self._set_runtime_choices(entry)
                     self.load_status.setText(f"Ollama no longer reports {model_id} loaded; no action was needed.")
@@ -1211,7 +1265,8 @@ class ModelsPage(QWidget):
                         extra_args.extend(["--mmproj", str(planned_arguments[index + 1])])
             current = self.runtime_controller.runtime_state("bonsai", refresh=True)
             aliases = {entry["name"], Path(entry["path"]).stem}
-            actually_served = any(model in aliases for model in current.get("served_models", []))
+            actually_served = (any(model in aliases for model in current.get("served_models", []))
+                               or self._inspector_loaded_for_entry(entry))
             if requested_unload and not actually_served:
                 self._set_runtime_choices(entry)
                 self.load_status.setText("The selected GGUF is no longer reported by llama.cpp; no process was stopped.")
@@ -1337,6 +1392,7 @@ class ModelsPage(QWidget):
         if result.get("ok") and self.runtime_controller is not None:
             service_id = "ollama" if result.get("runtime_id") == "ollama" else "bonsai"
             self.runtime_controller.runtime_state(service_id, refresh=True)
+            self.runtime_controller.request_model_inspector_refresh()
         if result.get("ok") and action == "load":
             self._update_placement(self._entries.get(self._loading_variant_key, {}), result.get("response"))
         if self._selected_key in self._entries:
@@ -1365,6 +1421,59 @@ class ModelsPage(QWidget):
                 self.placement_status.setText(self._layer_log_summary + ". Per-device model-buffer lines, when present, are shown separately; KV/compute buffers may differ.")
 
     def _update_placement(self, entry: dict, ollama_response: dict | None = None) -> None:
+        matched_instances, matched_endpoint_models = self._inspector_matches_for_entry(entry)
+        if matched_endpoint_models:
+            endpoint, model = matched_endpoint_models[0]
+            fields = [f"Ollama /api/ps (high-confidence exact model ID) reports loaded at {model.get('processor_placement') or 'placement unavailable'}"]
+            vram_bytes = model.get("size_vram_bytes")
+            if isinstance(vram_bytes, (int, float)):
+                fields.append(f"aggregate GPU allocation {_human_size(int(vram_bytes))}")
+            host_estimate = model.get("host_side_remainder_estimate_bytes")
+            if isinstance(host_estimate, (int, float)):
+                fields.append(f"host-side remainder estimate {_human_size(int(host_estimate))}; not a CPU-layer measurement")
+            context = (model.get("model_runtime_metadata") or {}).get("context_length", {}).get("value")
+            if isinstance(context, int):
+                fields.append(f"runtime-reported context {context:,}")
+            fields.append("per-GPU split unavailable")
+            if endpoint.get("mapping_confidence") == "low":
+                fields.append("endpoint-reported; PID attribution uncertain")
+            fields.append("process VRAM, KV, and host allocations are not substituted for weight placement")
+            self.placement_status.setText("; ".join(fields) + ".")
+            return
+        if matched_instances:
+            instance = matched_instances[0]
+            placement = instance.get("placement", {})
+            lines = [f"Inspector confirms an exact path match on {instance.get('harness_name') or instance.get('runtime')} PID {instance.get('pid')} (mapping confidence: {instance.get('endpoint_mapping_confidence', 'unknown')}; source: {instance.get('model_path_source', 'process command line')})."]
+            weight_buffers = [item for item in placement.get("model_buffers", [])
+                              if item.get("buffer_kind", "model") == "model"]
+            if weight_buffers:
+                lines.append("Model buffers (runtime log/journal): " + ", ".join(
+                    f"{item.get('device', 'unknown')} {_human_size(item.get('bytes'))} [source: {item.get('source', 'unknown')}; confidence: {item.get('confidence', 'unknown')}]"
+                    for item in weight_buffers))
+                if any(str(item.get("device", "")).upper() == "CPU_MAPPED" for item in weight_buffers):
+                    lines.append("CPU_MAPPED is host-mapped memory; it does not establish CPU-executed layers.")
+            else:
+                assessment = placement.get("assessment", {})
+                if assessment.get("status") == "estimated":
+                    lines.append(f"Model placement estimate*: {assessment.get('semantics') or assessment.get('source')} ({assessment.get('confidence', 'unknown')} confidence).")
+                else:
+                    lines.append("Model-weight buffer placement unavailable from matched runtime logs/API.")
+            context_buffers = placement.get("context_compute_buffers", [])
+            if context_buffers:
+                lines.append("KV/compute buffers (separate): " + ", ".join(
+                    f"{item.get('buffer_kind', 'context')} {item.get('device', 'unknown')} {_human_size(item.get('bytes'))}"
+                    for item in context_buffers))
+            else:
+                lines.append("KV/compute buffer split unavailable.")
+            devices = instance.get("gpu_process_memory", {}).get("devices", [])
+            if devices:
+                lines.append("Whole-process GPU VRAM (weights + KV/compute/other; separate metric): " + ", ".join(
+                    f"GPU {item.get('gpu_index')} {_human_size(item.get('used_memory_mib') * 1024**2) if isinstance(item.get('used_memory_mib'), (int, float)) else 'unavailable'} / {_human_size(item.get('total_memory_mib') * 1024**2) if isinstance(item.get('total_memory_mib'), (int, float)) else 'unavailable'}"
+                    for item in devices))
+            else:
+                lines.append("Whole-process per-GPU VRAM unavailable.")
+            self.placement_status.setText(" ".join(lines))
+            return
         if ollama_response:
             state = self.runtime_controller.runtime_state("ollama", refresh=True)
             details = next((item for item in state.get("loaded_model_details", []) if item.get("name", item.get("model")) == entry.get("runtime_id")), None)
@@ -1381,7 +1490,7 @@ class ModelsPage(QWidget):
             else:
                 self.placement_status.setText("Placement: llama.cpp startup logs may report layers or buffer allocation. Per-GPU/CPU split is shown only when a runtime log/API exposes it; artifact size is not loaded memory.")
         else:
-            self.placement_status.setText("Placement: runtime did not report a reliable per-GPU/CPU split. Artifact size is separate from loaded memory.")
+            self.placement_status.setText("Inspector has not confirmed this exact variant as loaded. Placement is unavailable; artifact size is separate from loaded memory.")
 
     def set_profile_save_status(self, message: str) -> None:
         count = len(self.profile.discovered_models)
