@@ -135,8 +135,8 @@ def _artifact_metadata(path: Path, model_name: str) -> dict[str, str]:
     }
 
 
-def _is_model_weight(path: Path) -> bool:
-    suffix = path.suffix.lower()
+def _is_model_weight(path: Path, suffix: str | None = None) -> bool:
+    suffix = (suffix or path.suffix).lower()
     name = path.name.lower()
     if name.startswith(RESOURCE_FILE_PREFIXES):
         return False
@@ -168,7 +168,18 @@ def scan_model_paths(paths: list[str | Path]) -> list[ModelArtifact]:
             ]
             for filename in filenames:
                 path = Path(current) / filename
-                if path.suffix.lower() not in MODEL_SUFFIXES or not _is_model_weight(path):
+                suffix = path.suffix.lower()
+                if path.is_symlink():
+                    # Some launchers expose a suffixless alias for a weight file.
+                    # Prefer a recognized target suffix, while retaining the link's
+                    # suffix when the target is an opaque blob (for example a cache).
+                    try:
+                        target_suffix = path.resolve(strict=True).suffix.lower()
+                    except OSError:
+                        target_suffix = ""
+                    if target_suffix in MODEL_SUFFIXES:
+                        suffix = target_suffix
+                if suffix not in MODEL_SUFFIXES or not _is_model_weight(path, suffix):
                     continue
                 try:
                     resolved = str(path.resolve())
@@ -181,7 +192,7 @@ def scan_model_paths(paths: list[str | Path]) -> list[ModelArtifact]:
                 artifacts.append(
                     ModelArtifact(
                         path.stem,
-                        path.suffix.lower().lstrip("."),
+                        suffix.lstrip("."),
                         size_bytes,
                         str(path),
                         model_name_for_path(path),

@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import json
 import os
+from itertools import islice
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import subprocess
+import pwd
+import re
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -108,6 +112,23 @@ SERVICE_CATALOG = (
 )
 
 
+def _bounded_children(directory: Path, *, directories: bool, limit: int) -> list[Path]:
+    """Return a stable, capped sample of immediate children without walking recursively."""
+    try:
+        with os.scandir(directory) as children:
+            selected = []
+            for child in islice(children, limit):
+                try:
+                    matches = child.is_dir(follow_symlinks=False) if directories else child.is_file(follow_symlinks=False)
+                except OSError:
+                    continue
+                if matches:
+                    selected.append(Path(child.path))
+        return sorted(selected)
+    except OSError:
+        return []
+
+
 class ServicesPage(QWidget):
     """Discover/configure local AI services and start or stop them explicitly."""
 
@@ -136,6 +157,7 @@ class ServicesPage(QWidget):
         self._status_lights: dict[str, QLabel] = {}
         self._action_buttons: dict[str, tuple[QPushButton, QPushButton]] = {}
         self._runtime_snapshots: dict[str, dict] = {}
+        self._ollama_model_roots_cache: list[Path] | None = None
 
         outer = QVBoxLayout(self)
         intro = QLabel(
@@ -405,17 +427,18 @@ class ServicesPage(QWidget):
         loaded_model_details: list[dict] = []
         model_source = "Runtime model endpoint unavailable"
         available_models_current = False
-        if state.startswith("Running") and service_id == "ollama":
+        if service_id == "ollama":
             available_payload = self._json_endpoint(spec.get("url", ""))
             if isinstance(available_payload, dict):
-                available_models_current = True
+                state = "Running · responding (system service)" if state.startswith("Running") else "Running · responding (local API)"
                 model_rows = available_payload.get("models", [])
                 if isinstance(model_rows, list):
+                    available_models_current = True
                     available_model_details = [
                         {key: row[key] for key in ("name", "model", "size", "details", "modified_at") if key in row}
                         for row in model_rows if isinstance(row, dict)
                     ]
-                available_models = self._model_names(available_payload, "models", "name", "model")
+                    available_models = self._model_names(available_payload, "models", "name", "model")
                 loaded_payload = self._json_endpoint(spec.get("models_url", ""))
                 if isinstance(loaded_payload, dict):
                     model_rows = loaded_payload.get("models", [])
@@ -428,12 +451,14 @@ class ServicesPage(QWidget):
                     model_source = "Ollama /api/tags and /api/ps"
                 else:
                     model_source = "Ollama /api/tags; loaded model query unavailable"
-        elif service_id == "ollama":
-            previous = self._runtime_snapshots.get(service_id, {})
-            available_models = list(previous.get("available_models", []))
-            available_model_details = list(previous.get("available_model_details", []))
-            if available_models:
-                model_source = "Last seen from Ollama /api/tags; service is not currently responding"
+            else:
+                if state.startswith("Running"):
+                    model_source = "Ollama service is active, but /api/tags is not responding"
+                previous = self._runtime_snapshots.get(service_id, {})
+                available_models = list(previous.get("available_models", []))
+                available_model_details = list(previous.get("available_model_details", []))
+                if available_models:
+                    model_source = "Last seen from Ollama /api/tags; service is not currently responding"
         elif state.startswith("Running") and models_url:
             payload = self._json_endpoint(models_url)
             if isinstance(payload, dict):
@@ -502,6 +527,10 @@ class ServicesPage(QWidget):
             configured / "build" / "bin" / "llama-server",
             configured / "bin" / "llama-server",
             configured / "llama.cpp" / "build" / "bin" / "llama-server",
+            # Unsloth's packaged/local llama.cpp checkouts are fixed, bounded
+            # locations; don't recursively search the home directory.
+            Path.home() / ".unsloth" / "llama.cpp" / "build" / "bin" / "llama-server",
+            Path.home() / ".unsloth" / "llama.cpp" / "llama-server",
         ]
         path_command = shutil.which("llama-server")
         if path_command:
@@ -511,6 +540,38 @@ class ServicesPage(QWidget):
             for entry in inventory.get("entries", []):
                 if entry.get("tool_id") == "llama-server" and entry.get("status") == "Found" and entry.get("path"):
                     candidates.append(Path(entry["path"]).expanduser())
+        # A launch script can start a llama-server binary that is outside the
+        # configured Bonsai project tree. While running, Linux exposes that exact
+        # executable through /proc/<pid>/exe; reuse it only if its basename is the
+        # actual server binary, never the shell/script launcher.
+        for pid in self._matching_processes("bonsai"):
+            try:
+                running_exe = Path(os.readlink(f"/proc/{pid}/exe"))
+            except OSError:
+                continue
+            if running_exe.name == "llama-server":
+                candidates.append(running_exe)
+        # Some launcher scripts execute a binary outside their project directory,
+        # so the child command line may no longer contain the configured root.
+        # A process explicitly named llama-server is a useful fallback candidate;
+        # inaccessible /proc entries are expected and simply remain unknown.
+        try:
+            proc_entries = Path("/proc").iterdir()
+        except OSError:
+            proc_entries = ()
+        for entry in proc_entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                process_name = (entry / "comm").read_text(errors="replace").strip()
+                process_args = (entry / "cmdline").read_bytes().decode(errors="replace").replace("\0", " ")
+                if process_name != "llama-server" or not any(token in process_args for token in ("--port 8081", "--port=8081", "-p 8081", "-p=8081")):
+                    continue
+                running_exe = Path(os.readlink(entry / "exe"))
+            except OSError:
+                continue
+            if running_exe.name == "llama-server":
+                candidates.append(running_exe)
         found = []
         seen = set()
         for candidate in candidates:
@@ -525,10 +586,205 @@ class ServicesPage(QWidget):
         """Return the first candidate for callers that need a simple readiness check."""
         return next(iter(self.llama_server_executables()), None)
 
-    def start_llama_server_for_model(self, model_path: str, executable_path: str = "", alias: str = "") -> tuple[bool, str]:
+    def ollama_local_models(self) -> list[dict]:
+        """Read bounded Ollama manifest names so installed models remain browsable offline.
+
+        The default Ollama model store and an explicit OLLAMA_MODELS path are checked
+        without walking outside those roots. These are installation facts only; the
+        runtime API must still confirm a model before loading it.
+        """
+        model_roots = self._ollama_model_roots()
+        models: dict[str, dict] = {}
+        count = 0
+        for model_root in model_roots:
+            manifest_root = model_root / "manifests"
+            registries = _bounded_children(manifest_root, directories=True, limit=256)[:16]
+            for registry in registries:
+                namespaces = _bounded_children(registry, directories=True, limit=128)
+                for namespace in namespaces:
+                    model_dirs = _bounded_children(namespace, directories=True, limit=256)
+                    for model_dir in model_dirs:
+                        tags = _bounded_children(model_dir, directories=False, limit=256)
+                        for tag in tags:
+                            count += 1
+                            if count > 1024:
+                                break
+                            try:
+                                if tag.stat().st_size > 256 * 1024:
+                                    continue
+                                manifest = json.loads(tag.read_text(encoding="utf-8"))
+                            except (OSError, UnicodeError, json.JSONDecodeError):
+                                continue
+                            if not isinstance(manifest, dict):
+                                continue
+                            config = manifest.get("config")
+                            layers = manifest.get("layers")
+                            if manifest.get("schemaVersion") != 2 or not isinstance(config, dict) or not isinstance(layers, list):
+                                continue
+                            layer_sizes = [
+                                layer.get("size") for layer in layers
+                                if isinstance(layer, dict) and isinstance(layer.get("size"), int)
+                                and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(layer.get("digest", "")))
+                            ]
+                            config_size = config.get("size")
+                            if len(layer_sizes) != len(layers) or not isinstance(config_size, int):
+                                continue
+                            model_name = model_dir.name if namespace.name == "library" else f"{namespace.name}/{model_dir.name}"
+                            model_id = f"{model_name}:{tag.name}"
+                            config_digest = str(config.get("digest", ""))
+                            digest_type, _, digest_hex = config_digest.partition(":")
+                            config_blob = model_root / "blobs" / f"sha256-{digest_hex}" if digest_type == "sha256" and re.fullmatch(r"[0-9a-fA-F]{64}", digest_hex) else None
+                            layer_details = []
+                            for layer in layers[:128]:
+                                digest = str(layer.get("digest", ""))
+                                blob_name = f"sha256-{digest.partition(':')[2]}"
+                                blob_path = model_root / "blobs" / blob_name
+                                layer_details.append({
+                                    "media_type": str(layer.get("mediaType", "")),
+                                    "digest": digest,
+                                    "size_bytes": int(layer["size"]),
+                                    "blob_path": str(blob_path),
+                                    "present": blob_path.is_file(),
+                                })
+                            models.setdefault(model_id, {
+                                "name": model_id,
+                                "manifest": str(tag),
+                                "size_bytes": config_size + sum(layer_sizes),
+                                "manifest_format": str(manifest.get("format", "")),
+                                "config_digest": config_digest,
+                                "config_blob": str(config_blob) if config_blob else "",
+                                "config_size": config_size,
+                                "layers": layer_details,
+                                "layers_omitted": max(0, len(layers) - len(layer_details)),
+                                "source": "Verified Ollama local manifest; model availability still requires runtime API confirmation",
+                            })
+                        if count > 1024:
+                            break
+                    if count > 1024:
+                        break
+                if count > 1024:
+                    break
+            if count > 1024:
+                break
+        scan_limited = count > 1024
+        for model in models.values():
+            model["manifest_scan_limited"] = scan_limited
+        return list(models.values())
+
+    def _ollama_model_roots(self) -> list[Path]:
+        """Resolve known user and systemd Ollama stores once without privileged reads."""
+        if self._ollama_model_roots_cache is not None:
+            return list(self._ollama_model_roots_cache)
+        values: list[Path] = []
+        service_home = ""
+        service_env: dict[str, str] = {}
+        service_user = ""
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            try:
+                result = subprocess.run(
+                    [systemctl, "show", "ollama.service", "--property=User", "--property=Environment", "--no-pager"],
+                    capture_output=True, text=True, timeout=1.5, check=False,
+                )
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        key, _, raw = line.partition("=")
+                        if key == "User":
+                            service_user = raw.strip()
+                        elif key == "Environment":
+                            try:
+                                for assignment in shlex.split(raw):
+                                    name, separator, value = assignment.partition("=")
+                                    if separator:
+                                        service_env[name] = value
+                            except ValueError:
+                                continue
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        # systemctl may be unavailable inside a restricted desktop launch. The
+        # unit and its direct drop-ins are still readable as ordinary files, so
+        # consult only the standard Ollama unit paths rather than guessing folders.
+        unit_files = [
+            Path("/etc/systemd/system/ollama.service"),
+            Path("/run/systemd/system/ollama.service"),
+            Path("/usr/local/lib/systemd/system/ollama.service"),
+            Path("/usr/lib/systemd/system/ollama.service"),
+            Path("/lib/systemd/system/ollama.service"),
+        ]
+        dropin_dirs = [
+            Path("/etc/systemd/system/ollama.service.d"),
+            Path("/run/systemd/system/ollama.service.d"),
+            Path("/usr/local/lib/systemd/system/ollama.service.d"),
+            Path("/usr/lib/systemd/system/ollama.service.d"),
+            Path("/lib/systemd/system/ollama.service.d"),
+        ]
+        config_files = [path for path in unit_files if path.is_file()]
+        for directory in dropin_dirs:
+            config_files.extend(path for path in _bounded_children(directory, directories=False, limit=64)
+                                if path.suffix == ".conf")
+        in_service_section = False
+        for config_file in config_files:
+            try:
+                if config_file.stat().st_size > 1024 * 1024:
+                    continue
+                lines = config_file.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            in_service_section = False
+            for line in lines:
+                line = line.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    in_service_section = line == "[Service]"
+                    continue
+                if not in_service_section or "=" not in line:
+                    continue
+                key, raw = (part.strip() for part in line.split("=", 1))
+                if key == "User":
+                    service_user = raw
+                elif key == "Environment":
+                    try:
+                        assignments = shlex.split(raw)
+                    except ValueError:
+                        continue
+                    for assignment in assignments:
+                        name, separator, value = assignment.partition("=")
+                        if separator:
+                            service_env[name] = value
+        service_home = service_env.get("HOME", "")
+        if not service_home and service_user:
+            try:
+                service_home = pwd.getpwnam(service_user).pw_dir
+            except KeyError:
+                pass
+        configured_roots = [os.environ.get("OLLAMA_MODELS", ""), service_env.get("OLLAMA_MODELS", "")]
+        for configured in configured_roots:
+            if configured.strip():
+                expanded = configured.strip().replace("~", service_home, 1) if configured.strip().startswith("~") and service_home else configured.strip()
+                values.append(Path(expanded).expanduser())
+        for home in (service_home, str(Path.home())):
+            if home:
+                values.append(Path(home).expanduser() / ".ollama" / "models")
+        unique = []
+        seen = set()
+        for path in values:
+            normalized = str(path)
+            if normalized not in seen:
+                seen.add(normalized)
+                unique.append(path)
+        self._ollama_model_roots_cache = unique
+        return list(unique)
+
+    def start_llama_server_for_model(self, model_path: str, executable_path: str = "", alias: str = "",
+                                     extra_args: list[str] | None = None) -> tuple[bool, str]:
         """Start a managed llama-server for one exact local GGUF artifact."""
         path = Path(model_path).expanduser()
-        if not path.is_file() or path.suffix.lower() != ".gguf":
+        try:
+            resolved_model = path.resolve(strict=True)
+        except OSError:
+            resolved_model = path
+        if not path.is_file() or ".gguf" not in {path.suffix.lower(), resolved_model.suffix.lower()}:
             return False, "llama.cpp direct loading requires an existing .gguf file."
         if self._service_state(self._spec("bonsai")).startswith("Running"):
             return False, "The llama.cpp endpoint is already running; resolve its current runtime before loading another artifact."
@@ -536,14 +792,40 @@ class ServicesPage(QWidget):
         if executable and (not executable.is_file() or not os.access(executable, os.X_OK)):
             return False, f"Selected llama-server executable is unavailable or not executable: {executable}"
         if executable is None:
-            return False, "No executable llama-server was found in the configured Bonsai/llama.cpp folder or PATH."
+            launcher = Path(self._path_for("bonsai")).expanduser() / "scripts" / "start_llama_server.sh"
+            if launcher.is_file():
+                return False, (
+                    f"Bonsai launcher found at {launcher}, but no directly executable llama-server was found. "
+                    "Locate the built llama-server executable in Software → Optimization and rescan; "
+                    "the launcher script alone cannot be used to load a selected GGUF."
+                )
+            return False, (
+                "No executable llama-server was found. Configure the Bonsai project folder on Services, "
+                "then locate a built llama-server executable in Software → Optimization and rescan."
+            )
+        validated_args: list[str] = []
+        extra_args = list(extra_args or [])
+        index = 0
+        while index < len(extra_args):
+            option = extra_args[index]
+            if option != "--mmproj" or index + 1 >= len(extra_args):
+                return False, f"Unsupported launch-plan argument for llama-server: {option}"
+            companion = Path(extra_args[index + 1]).expanduser()
+            try:
+                companion = companion.resolve(strict=True)
+            except OSError:
+                return False, f"Required projector companion is unavailable: {extra_args[index + 1]}"
+            if not companion.is_file() or companion.suffix.lower() != ".gguf":
+                return False, f"Required projector companion is not an existing GGUF file: {companion}"
+            validated_args.extend(["--mmproj", str(companion)])
+            index += 2
         self._launch_process(
             "bonsai",
             str(executable),
-            ["--model", str(path.resolve()), "--alias", alias or path.stem, "--host", "127.0.0.1", "--port", "8081"],
+            ["--model", str(resolved_model), "--alias", alias or path.stem, "--host", "127.0.0.1", "--port", "8081", *validated_args],
             str(executable.parent),
         )
-        return True, f"Started managed llama-server with exact artifact {path.resolve()}."
+        return True, f"Started managed llama-server with exact artifact {resolved_model}."
 
     def runtime_states(self, refresh: bool = False) -> list[dict]:
         """Return the current structured state for all configured catalog services."""
@@ -657,12 +939,12 @@ class ServicesPage(QWidget):
         self._log(f"{self._spec(service_id)['name']} process exited with code {code}.")
         self.refresh_status()
 
-    def start_service(self, service_id: str) -> None:
+    def start_service(self, service_id: str) -> bool:
         spec = self._spec(service_id)
         state = self._service_state(spec)
         if state.startswith("Running") or state.startswith("Starting"):
             self._log(f"{spec['name']} is already running; reusing the existing service.")
-            return
+            return True
         path = Path(self._path_for(service_id)).expanduser()
         kind = spec["kind"]
 
@@ -671,29 +953,29 @@ class ServicesPage(QWidget):
                 auth = shutil.which("pkexec")
                 if not auth:
                     self._log("Cannot start Ollama: pkexec is unavailable for system-service authorization.")
-                    return
+                    return False
                 self._launch_process(service_id, auth, ["systemctl", "start", spec["unit"]], str(Path.home()))
             else:
                 self._launch_process(service_id, "systemctl", ["--user", "start", spec["unit"]], str(Path.home()))
-            return
+            return True
         if kind == "docker":
             if not path.is_file():
                 self._log(f"Docker executable not found: {path}")
-                return
+                return False
             self._launch_process(service_id, str(path), ["start", spec["container"]], str(Path.home()))
-            return
+            return True
         if service_id == "comfyui":
             python = path / ".venv" / "bin" / "python"
             if not python.is_file() or not (path / "main.py").is_file():
                 self._log(f"ComfyUI is not configured at {path}; use Browse to select its installation folder.")
-                return
+                return False
             self._launch_process(service_id, str(python), ["main.py", "--listen", "127.0.0.1", "--port", "8188"], str(path))
-            return
+            return True
         if service_id == "bonsai":
             launcher = path / "scripts" / "start_llama_server.sh"
             if not launcher.is_file():
                 self._log(f"Bonsai launcher not found at {launcher}; use Browse to select Bonsai-demo.")
-                return
+                return False
             env = {
                 "PORT": "8081",
                 "BONSAI_CTX": "65536",
@@ -702,26 +984,27 @@ class ServicesPage(QWidget):
             }
             if not os.access(launcher, os.X_OK):
                 self._log(f"Bonsai launcher is not executable: {launcher}")
-                return
+                return False
             self._launch_process(service_id, str(launcher), ["--alias", "bonsai2-27b"], str(path), env)
-            return
+            return True
         if service_id == "a1111":
             launcher = path / "webui.sh"
             if not launcher.is_file():
                 self._log(f"A1111 webui.sh not found under {path}; use Browse to select its installation folder.")
-                return
+                return False
             self._launch_process(service_id, "/bin/bash", [str(launcher)], str(path), {"COMMANDLINE_ARGS": "--listen --port 7860"})
-            return
+            return True
         if service_id == "hermes":
             if not path.is_file() or not os.access(path, os.X_OK):
                 self._log(f"Hermes executable not found or not executable: {path}")
-                return
+                return False
             terminal = shutil.which("x-terminal-emulator")
             if not terminal:
                 self._log("No graphical terminal emulator was found for the interactive Hermes client.")
-                return
+                return False
             self._launch_process(service_id, terminal, ["-e", str(path)], str(Path.home()))
-            return
+            return True
+        return False
 
     def stop_service(self, service_id: str) -> None:
         spec = self._spec(service_id)
@@ -787,12 +1070,19 @@ class ServicesPage(QWidget):
                 args = (entry / "cmdline").read_bytes().decode(errors="replace").replace("\0", " ")
             except OSError:
                 continue
+            try:
+                process_name = (entry / "comm").read_text(errors="replace").strip()
+            except OSError:
+                process_name = ""
             if service_id == "hermes":
                 matched = str(root) in args or ".hermes/hermes-agent" in args
             elif service_id == "comfyui":
                 matched = str(root) in args and "main.py" in args
             elif service_id == "bonsai":
-                matched = str(root) in args and ("llama-server" in args or "start_llama_server.sh" in args)
+                matched = (
+                    (str(root) in args and ("llama-server" in args or "start_llama_server.sh" in args))
+                    or (process_name == "llama-server" and any(token in args for token in ("--port 8081", "--port=8081", "-p 8081", "-p=8081")))
+                )
             elif service_id == "a1111":
                 matched = str(root) in args and ("launch.py" in args or "webui.sh" in args)
             else:

@@ -94,6 +94,10 @@ class RuntimeController(QObject):
     def llama_server_executables(self) -> list:
         return list(self._backend_call("llama_server_executables") or [])
 
-    def start_llama_server_for_model(self, model_path: str, executable_path: str = "", alias: str = ""):
-        result = self._backend_call("start_llama_server_for_model", model_path, executable_path, alias)
+    def ollama_local_models(self) -> list:
+        return list(self._backend_call("ollama_local_models") or [])
+
+    def start_llama_server_for_model(self, model_path: str, executable_path: str = "", alias: str = "",
+                                     extra_args: list[str] | None = None):
+        result = self._backend_call("start_llama_server_for_model", model_path, executable_path, alias, extra_args)
         return result if result is not None else (False, "Services is not available to start a runtime.")
