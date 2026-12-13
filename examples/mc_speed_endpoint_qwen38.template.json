@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "mode": "endpoint",
+  "manifest_path": "../benchmarks/pilots/qwen_deployment_pilot_v1.json",
+  "selection": {
+    "family": "Qwen 3.8",
+    "variant": "REPLACE_WITH_EXACT_LOCAL_VARIANT_LABEL",
+    "runtime_model_id": "REPLACE_WITH_EXACT_LOCAL_MODEL_ID",
+    "revision": null
+  },
+  "runtime": {
+    "name": "REPLACE_WITH_RUNTIME_NAME",
+    "protocol": "openai-chat-completions",
+    "endpoint": "http://127.0.0.1:8081/v1/chat/completions",
+    "version": null
+  },
+  "timeout_seconds": 900,
+  "run_label": "qwen38-pilot",
+  "output_path": "../runs/qwen38-speed-result.json",
+  "human_output": true
+}

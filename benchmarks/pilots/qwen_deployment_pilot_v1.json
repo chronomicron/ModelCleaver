@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "manifest_id": "qwen-deployment-pilot-v1",
+  "title": "Qwen 3.8 vs Qwen 4 local deployment pilot",
+  "purpose": "Compare two different model releases as deployment choices under one fixed short workload. This is not a quantization-loss or same-source transformation study.",
+  "comparison_scope": {
+    "kind": "different_model_deployment_tradeoff",
+    "model_slots": ["qwen_3_8", "qwen_4"],
+    "strict_pairing_requires_same_manifest": true,
+    "limits": [
+      "Report each exact model/runtime identity and settings; family names alone do not pin a model revision.",
+      "Differences can reflect model, tokenizer, template, runtime, and placement; they do not isolate a single cause.",
+      "Ten tasks are a pilot screen, not a broad capability or quality estimate."
+    ]
+  },
+  "protocol": {
+    "system_prompt": "Follow the user request. Be concise. When a strict output format is requested, return only that format. Do not claim facts that are not in the prompt.",
+    "warmup": {
+      "id": "excluded-warmup-001",
+      "user_prompt": "Reply with exactly the word READY.",
+      "included_in_quality_score": false,
+      "included_in_pilot_timing_summary": false,
+      "record_separately": true
+    },
+    "pilot_requests_per_model": 10,
+    "requests_per_item": 1,
+    "request_order": "manifest order; record model run order and wall-clock start so future paired runs can counterbalance",
+    "same_manifest_messages_for_each_model": true,
+    "answer_budget_tokens": 192,
+    "temperature": 0,
+    "timing_capture": [
+      "client time-to-first-token when streaming exposes content arrival",
+      "client end-to-end time",
+      "runtime-reported prefill/prompt tokens and duration when available",
+      "runtime-reported decode tokens and duration when available",
+      "preserve unavailable metrics as null with a reason"
+    ],
+    "response_reuse": "Save every pilot response and timing record in the speed result. The quality evaluator must score those saved responses offline and must not issue a second model request."
+  },
+  "items": [
+    {
+      "id": "arith-boxes-001",
+      "family": "numeric_reasoning",
+      "user_prompt": "A workshop receives 24 boxes containing 18 bolts each. It uses all bolts from 7 boxes. How many bolts remain? Reply with one base-10 integer and no other text.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_integer",
+        "expected": 306,
+        "normalization": "trim surrounding whitespace; require the entire remaining response to be one signed base-10 integer"
+      }
+    },
+    {
+      "id": "time-arrival-001",
+      "family": "numeric_reasoning",
+      "user_prompt": "A trip starts at 08:35 and lasts 2 hours 47 minutes. Give the arrival time in 24-hour HH:MM format only.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_text",
+        "expected": "11:22",
+        "normalization": "trim surrounding whitespace only"
+      }
+    },
+    {
+      "id": "json-inventory-001",
+      "family": "format_following",
+      "user_prompt": "A basket has 13 apples and 8 oranges. You use 5 apples and 3 oranges. Return JSON only, with exactly the integer keys apples_left and oranges_left.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "json_exact_object",
+        "expected": {"apples_left": 8, "oranges_left": 5},
+        "normalization": "parse the whole response as JSON; require exactly these keys and integer values"
+      }
+    },
+    {
+      "id": "note-date-recall-001",
+      "family": "provided_context_recall",
+      "user_prompt": "Read this note: 'The first inspection was on 2026-02-04. The replacement part arrived on 2026-02-09. The follow-up inspection was on 2026-02-11.' Return the inspection dates in chronological order, separated by a comma and one space, with no other text.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_text",
+        "expected": "2026-02-04, 2026-02-11",
+        "normalization": "trim surrounding whitespace only"
+      }
+    },
+    {
+      "id": "ordered-bullets-001",
+      "family": "instruction_following",
+      "user_prompt": "Write exactly three bullet points, one word per bullet, using these words in alphabetical order: coral, amber, birch. Include no other text.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_bullet_list",
+        "expected": ["amber", "birch", "coral"],
+        "normalization": "trim each non-empty line; require exactly three lines, each formatted as a dash followed by one expected word"
+      }
+    },
+    {
+      "id": "syllogism-001",
+      "family": "logical_reasoning",
+      "user_prompt": "All Nars are blue. No blue objects are triangular. Are any Nars triangular? Answer Yes or No only.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_choice",
+        "expected": "No",
+        "normalization": "trim surrounding whitespace and compare case-insensitively"
+      }
+    },
+    {
+      "id": "ordering-inference-001",
+      "family": "logical_reasoning",
+      "user_prompt": "Every lamp is a tool. Every tool stored in cabinet B is metal. Some lamps are stored in cabinet B. Are some lamps metal? Answer Yes or No only.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_choice",
+        "expected": "Yes",
+        "normalization": "trim surrounding whitespace and compare case-insensitively"
+      }
+    },
+    {
+      "id": "unit-conversion-001",
+      "family": "numeric_reasoning",
+      "user_prompt": "A tank contains 4.5 liters of water. You pour out 750 milliliters. How many milliliters remain? Reply with one integer and no other text.",
+      "scoring": {
+        "mode": "deterministic",
+        "checker": "exact_integer",
+        "expected": 3750,
+        "normalization": "trim surrounding whitespace; require the entire remaining response to be one signed base-10 integer"
+      }
+    },
+    {
+      "id": "incident-summary-001",
+      "family": "summarization",
+      "user_prompt": "Summarize this incident in no more than 35 words: At 09:10 the backup began. At 09:18 an alert stopped it because the source drive was full. The operator cleared 12 GB, retried at 09:42, and the backup completed. No records were lost.",
+      "scoring": {
+        "mode": "manual_review",
+        "scale": {"min": 0, "max": 2},
+        "criteria": [
+          "0: misses or changes the cause, recovery, or outcome; or adds unsupported claims.",
+          "1: preserves the main outcome but omits one important detail (full drive, 12 GB cleared, retry/completion, or no records lost).",
+          "2: accurately states the full-drive cause, cleanup/retry/completion, and no-loss outcome within the word limit."
+        ],
+        "critical_errors": ["claims data was lost", "claims a cause not stated in the note"],
+        "automated_score": null
+      }
+    },
+    {
+      "id": "deployment-choice-001",
+      "family": "deployment_tradeoff",
+      "user_prompt": "You have a 10 GiB GPU and need at least 4 generated tokens per second. In the same recorded workload, Option A used 8 GiB and generated 5 tokens per second; Option B used 12 GiB and generated 7 tokens per second. Which option meets both constraints? Explain the speed-versus-fit tradeoff in two sentences.",
+      "scoring": {
+        "mode": "manual_review",
+        "scale": {"min": 0, "max": 2},
+        "criteria": [
+          "0: chooses B as meeting both constraints, misses the VRAM limit, or materially misstates the measurements.",
+          "1: chooses A correctly but gives little explanation of why faster B does not fit.",
+          "2: chooses A as the feasible option, notes B is faster but exceeds the 10 GiB limit, and stays within two sentences."
+        ],
+        "critical_errors": ["claims Option B fits in 10 GiB", "recasts this as a quantization-loss comparison"],
+        "automated_score": null
+      }
+    }
+  ]
+}

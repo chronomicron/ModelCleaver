@@ -143,7 +143,54 @@ The package also provides the short `mc-models` command after installation. Its 
 .venv/bin/mc-models --json --watch 2
 ```
 
-To invoke it from any working directory, set `MODEL_CLEAVER_HOME` to the checkout path. For example, add this function to `~/.bashrc` (replace the path; quoting supports spaces):
+The first load-and-fit evaluator is a standalone, read-only terminal app. Its primary interface is a versioned JSON setup file and a versioned JSON result file; scripts can run it without importing or launching the GUI. It uses the structured `mc-models` snapshot/API, never parses human output, and does not start or alter a model:
+
+```bash
+.venv/bin/mc-fit --config examples/mc_fit_config.json
+.venv/bin/mc-models --json > /tmp/models-snapshot.json
+.venv/bin/mc-fit --config examples/mc_fit_config.json --snapshot /tmp/models-snapshot.json --output /tmp/qwen-fit.json --quiet
+.venv/bin/mc-fit --model-path '/models/example.gguf' --family 'Example family' --variant 'Q4_K_M derived' --revision 'source-commit-or-tag' --output /tmp/example-fit.json --require-loaded
+```
+
+[`examples/mc_fit_config.json`](examples/mc_fit_config.json) shows config schema 1. It contains the exact selection, optional context/placement settings, an optional snapshot path, an output path, and whether to print the human summary. Paths in the config are resolved relative to the config file; `--snapshot` and `--output` override configured paths. If no output path is provided, a timestamped JSON result is created in the current directory. The `mc-fit` entry point is registered when the project is installed or reinstalled into the environment (`.venv/bin/python -m pip install -e .`). The equivalent module invocation is `.venv/bin/python -m model_cleaver.load_fit_evaluator --config examples/mc_fit_config.json`.
+
+By default, `mc-fit` collects a fresh snapshot through the structured `collect_snapshot()` API. `--snapshot FILE` (or `--snapshot -` for stdin) consumes a bounded `mc-models --json` snapshot. The evaluator also reads bounded Linux `/proc/meminfo` and memory-pressure counters for system RAM, swap, and pressure where available. The stable result schema 3 keeps process VRAM, model buffers, KV/compute, host-mapped memory, system memory, and device-wide capacity separate; missing evidence is unavailable. An observed load is only a partial fit result because this pass does not test speed, quality, sustained stability, or context limits. Load duration is unavailable unless supplied by a caller with a measurement.
+
+Every successful evaluation writes JSON even when the terminal summary is suppressed with `--quiet`; `--json` additionally writes the JSON result to stdout for pipelines. Exit codes are 0 for a written result, 2 for invalid config/snapshot input, 3 for runtime collection/evaluation failure, 4 for result-file write failure, and 5 when `--require-loaded` is set and the selected variant was not confirmed loaded. The report records config schema/source, snapshot source, output path, exact model/runtime identity and provenance, and evaluator version. Runtime-reported versions/digests remain distinct from user labels and are not represented as independent artifact verification.
+
+Every report identifies family and variant labels, exact runtime model ID or canonical artifact path, model revision/digest, runtime version, and evaluator version. Use `--family`, `--variant`, and `--revision` to attach catalog labels or a recorded source revision; those CLI values are marked user-provided, and a variant label is not treated as a verified revision. Runtime-reported digests are identified as such and are not independently verified by the evaluator. Missing revision, digest, or version values are explicitly unavailable.
+
+The evaluator accepts the current `mc-models` snapshot schema version `"1.3"`; this is independent of the integer config schema 1 and result schema 3. When replaying a saved snapshot, host RAM, swap, and pressure are unavailable unless the snapshot itself captured them. The evaluator does not fill historical gaps with readings from the machine running the replay.
+
+The shared [10-question Qwen deployment pilot](benchmarks/pilots/qwen_deployment_pilot_v1.json) defines one excluded warm-up, fixed prompts, deterministic checks, and two manual-review items. It frames Qwen 3.8 vs Qwen 4 as a deployment tradeoff between different models. `mc-speed` imports saved llama-bench JSON, runs an owned `llama-bench` child, or captures this pilot from an already-ready loopback endpoint. Endpoint mode verifies the exact served/loaded ID before and after the run, sends one excluded warm-up followed by the ten manifest prompts in order, and saves answers/timings for offline `mc-quality` without a second request. It never starts or stops services. `mc-fit` remains focused on load and placement evidence.
+
+The speed importer can be checked against the recorded Inkling fixture without running a benchmark:
+
+```bash
+.venv/bin/mc-speed --config examples/mc_speed_import_config.json --output /tmp/inkling-speed-result.json
+```
+
+`mc-speed` endpoint mode accepts either OpenAI-compatible chat completions (llama.cpp/Unsloth-style) or Ollama's native `/api/chat`. It requests streaming output to measure client first-content and end-to-end time; only Ollama timing fields or fields explicitly present in streamed JSON are used for runtime prompt/decode rates. First content is a chunk boundary, not necessarily a single token. Ollama `/api/ps` or an OpenAI-compatible `/models` endpoint must report the exact configured model ID before requests begin; identity is checked again at the end. Requests are loopback-only with a 1 MiB stream cap, 128 KiB answer cap, and configured 1–1800 second timeout; identity responses are capped at 1 MiB. Warm-up is stored separately and excluded from timed/quality summaries. Every item is checkpointed as it completes; failures retain partial output and mark later items not run.
+
+Credential configuration may name an environment variable or a protected local key file. The secret value is used only for request headers and is never written to the result or logs; key files must be owned by the current user and exclude group/other access (for example `chmod 600`). Do not put API tokens in JSON configs. The [Qwen 3.8 template](examples/mc_speed_endpoint_qwen38.template.json) and [Qwen 4 template](examples/mc_speed_endpoint_qwen4.template.json) share the same manifest but require the user to fill exact local model IDs and runtime details; they do not assume tags are installed. Run each after confirming its endpoint is already serving that ID:
+
+```bash
+.venv/bin/mc-speed --config examples/mc_speed_endpoint_qwen38.template.json
+.venv/bin/mc-speed --config examples/mc_speed_endpoint_qwen4.template.json
+.venv/bin/mc-quality --config examples/mc_quality_config.json --output /tmp/qwen-quality-result.json
+```
+
+`mc-quality` phase 1 runs the packaged five-task Inkling smoke suite against an explicitly configured loopback OpenAI-compatible endpoint. It writes an atomic JSON checkpoint after each attempted item and preserves failed/capped/not-run outcomes. The code-generation response stays pending human review and is never executed. This mode can be exercised with mocked transport without contacting a model. Example config: [`examples/mc_quality_smoke_config.json`](examples/mc_quality_smoke_config.json).
+
+The offline pilot scorer is a separate mode. After a response-capturing speed result exists, configure `examples/mc_quality_config.json` with its path and score it without another model request:
+
+```bash
+.venv/bin/mc-quality --config examples/mc_quality_config.json --output /tmp/qwen-quality-result.json
+```
+
+`mc-speed` emits `model_cleaver.speed_result` schema 1 in every mode. The llama-bench importer includes build identity, settings, raw source hash, and reported repetitions; TTFT and task answers are unavailable there. Endpoint mode includes exact configured model/runtime identity, manifest hash, warm-up separately, and per-item response text, finish state, client timings, usage, runtime stats, response hash, and explicit unknowns. Both `mc-quality` modes emit `model_cleaver.quality_result` schema 1. Smoke mode records each endpoint reply and deterministic checks; `score-saved` rejects a manifest-hash mismatch, scores deterministic pilot checks, and carries subjective items as pending review. Saved speed answers are its only response input.
+
+To invoke `mc-models` from any working directory, set `MODEL_CLEAVER_HOME` to the checkout path. For example, add this function to `~/.bashrc` (replace the path; quoting supports spaces):
 
 ```bash
 export MODEL_CLEAVER_HOME="$HOME/workspace/ModelCleaver"

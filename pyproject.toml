@@ -16,9 +16,12 @@ gui = ["PySide6-Essentials>=6.6"]
 [project.scripts]
 model-cleaver = "model_cleaver.__main__:main"
 mc-models = "model_cleaver.model_inspector:main"
+mc-fit = "model_cleaver.load_fit_evaluator:main"
+mc-speed = "model_cleaver.speed_evaluator:main"
+mc-quality = "model_cleaver.quality_evaluator:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-model_cleaver = ["assets/*.png"]
+model_cleaver = ["assets/*.png", "data/*.json"]

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "mode": "score-saved",
+  "manifest_path": "../benchmarks/pilots/qwen_deployment_pilot_v1.json",
+  "speed_result_path": "/tmp/qwen-speed-result.json",
+  "output_path": "/tmp/qwen-quality-result.json",
+  "human_output": true
+}

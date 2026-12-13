@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "selection": {
+    "kind": "ollama",
+    "runtime_id": "qwen3.5:9b",
+    "family": "Qwen 3.5",
+    "family_source": "User catalog label",
+    "variant": "9B local Ollama variant",
+    "variant_source": "User catalog label; not a verified revision"
+  },
+  "requested_context": 4096,
+  "requested_placement": [],
+  "snapshot_path": null,
+  "output_path": "/tmp/model-cleaver-load-fit-result.json",
+  "human_output": true
+}

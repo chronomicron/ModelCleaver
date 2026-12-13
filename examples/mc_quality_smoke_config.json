@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "mode": "smoke",
+  "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+  "model_id": "exact-local-served-id",
+  "model_label": "User-provided model label",
+  "runtime_name": "Local OpenAI-compatible server",
+  "max_tokens": 1024,
+  "timeout_seconds": 900,
+  "run_label": "local-smoke",
+  "output_path": "../runs/quality-smoke/result.json",
+  "human_output": true
+}
