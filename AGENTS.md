@@ -27,6 +27,7 @@ Treat each device as an independent memory budget. Record model artifact size se
 - [`OPTIMIZATION_PLAYBOOK.md`](OPTIMIZATION_PLAYBOOK.md) — candidate methods and experiment priorities.
 - [`MODEL_FIT_METHODS.md`](MODEL_FIT_METHODS.md) — catalog of ways to reduce model/runtime footprint, with compatibility and evidence notes.
 - [`MODEL_BENCHMARK_METHODS.md`](MODEL_BENCHMARK_METHODS.md) — memory, speed, quality, and reliability evaluation methods.
+- [`Benchmark_methods_1.md`](Benchmark_methods_1.md), [`Benchmark_methods_2.md`](Benchmark_methods_2.md), and [`Benchmark_methods_3.md`](Benchmark_methods_3.md) — implementation roadmaps and current status for Load & Fit, Speed, and Quality CLI evaluators.
 - [`RELATED_WORK.md`](RELATED_WORK.md) — external tools, research, community reports, and their evidence limits.
 - [`src/model_cleaver/README.md`](src/model_cleaver/README.md) — source-level module map.
 

@@ -6,14 +6,16 @@
 
 The [Inkling runner](experiments/inkling-2-mini/run_quality.py) already calls an OpenAI-compatible endpoint, records prompts, output, usage, finish reason and elapsed seconds, hashes the suite and scorer version, and atomically checkpoints after tasks. Four task types have deterministic criteria; coding is marked for manual review. It records failed/interrupted and subsequent unrun tasks. Its reasoning-mode argument describes server configuration; the request does not independently verify it. The historical [five-task baseline](experiments/inkling-2-mini/README.md) includes a manually assessed coding outcome. Preserve its scoring provenance when reading old records.
 
-The [Benchmarks page](src/model_cleaver/ui/benchmarks_page.py) already launches this checkout-relative script asynchronously, writes run metadata and reports passed automated criteria and manual-review count. Its finish handler can skip a malformed quality result while leaving the process marked completed. The [CleaverBench prototype](src/model_cleaver/cleaverbench.py) adds seeded tasks, multi-turn probes and paired summaries. Its comparator joins overlapping IDs; identical IDs can represent different generated questions. Its model-code subprocess is unsuitable for automatic execution on a user's workstation. There is no installed, general-purpose quality evaluator or validated GUI comparison flow. Packaging the existing behavior, enforcing pairing and validating results are the first dependencies.
+The installed, Qt-independent [`mc-quality` evaluator](src/model_cleaver/quality_evaluator.py) has two modes: a packaged five-task smoke run against an explicitly configured loopback OpenAI-compatible endpoint, and offline scoring of answers captured by the shared ten-item pilot. Smoke mode checkpoints each attempt and applies deterministic math, formatting, and recall checks; code output remains pending human review and is never executed. Offline scoring verifies the manifest hash, makes no model requests, and leaves subjective items pending review. Both write `model_cleaver.quality_result` schema 1. The [Benchmarks GUI page](src/model_cleaver/ui/benchmarks_page.py) still runs its existing fixed-task flow and does not yet read standalone `mc-quality` reports. A strict paired-comparison command, resumable multi-model comparison, and validated GUI result reader remain future work. The [CleaverBench prototype](src/model_cleaver/cleaverbench.py) remains exploratory; its generated tasks and comparator must not be treated as the accepted pairing implementation.
 
-## Proposed standalone contract
+## Target standalone contract (comparison mode not implemented)
 
 ```bash
 mc-quality --config quality.json --output runs/quality-001/result.json --json
 mc-quality compare --baseline runs/original/result.json --candidate runs/quality-001/result.json --output runs/pair-001/result.json
 ```
+
+The first command reflects the current config-based evaluator. The `compare` command is a proposed future interface; the current CLI has `smoke` and `score-saved` modes and does not yet produce a paired comparison report.
 
 Illustrative v1 input:
 
@@ -60,13 +62,13 @@ Use atomic result replacement and incremental per-item checkpoints. Put final JS
 
 | Phase | Work and dependencies | Acceptance evidence |
 | --- | --- | --- |
-| 1. Packaged smoke CLI | Reuse fixed tasks and scorer behavior; make data available from the installed package and adapt existing checkpoints into result v1. Build mock endpoint fixtures for good, malformed, capped and interrupted replies. | CLI works outside the checkout without Qt. Deterministic checks agree with legacy scoring on saved outputs. Coding stays manual. A timed-out task and its unrun successors survive in the report. |
+| 1. Packaged smoke CLI — **implemented** | The standalone evaluator packages the five-task smoke manifest and scorer, writes schema-v1 results, and also scores saved ten-item pilot responses offline. | Both CLI modes are available without importing Qt. Smoke results keep code review manual; saved-response scoring checks the manifest hash and makes no model calls. Continue expanding fixture coverage for malformed, capped and interrupted responses. |
 | 2. Strict pairing and resume | Implement manifests and comparator before expanding search; ensure item IDs are unique, content matches, scheduled outcomes are accounted for, retries have explicit lineage. | Same IDs with different realized prompts are rejected. Cancelling after item two preserves both outputs. Resume with changed artifact or scorer is rejected; valid resume does not double-count completed items. |
 | 3. Benchmarks reader | After the CLI contract, reuse the existing QProcess, local benchmark directory, atomic run record and output console. Models selects the exact variant; Services/controller supplies the verified endpoint. GUI saves config, launches the CLI and reads progress without blocking. | On finish validate expected path, schema, run ID, config hash and terminal status. Missing/malformed/unsupported results show an incomplete report and diagnostic. Old reports remain browsable as history with their original scoring version. An older file cannot silently satisfy a new invocation. |
 | 4. Wider coverage | Suite licensing, scorer fixtures and UX for human review can proceed independently. Add held-out runs, multiple contexts and isolated code evaluation after pairing works. Add logit diagnostics only for verified backends. | A finalist comparison exposes task-level regressions, review backlog, completion budgets and held-out coverage. An unavailable capability never appears as a measured zero. |
 
 The concise report should show evaluated variant/reference, suite/split, tasks passed/attempted by family, pending reviews and capped/failed counts. Expand an item to see its rubric, output, evidence and timing. Compare saved reports through a paired-outcome table and per-family delta plot with counts or uncertainty; use a distinct marker for missing judgments. Link to speed/fit records only for matching scopes. Persist the comparison with references to its input digests so changing a GUI selection cannot change a saved conclusion.
 
-## First implementation milestone
+## First implementation milestone — implemented
 
-Produce a standalone `mc-quality` smoke report from the existing five tasks with reproducible manifest identity, per-criterion scores, manual coding status and durable partial output. Acceptance is an offline fixture replay or mock endpoint whose saved report gives identical results from a terminal and a future GUI reader, including when one response is capped or malformed.
+The standalone `mc-quality` smoke and saved-response scoring modes produce versioned JSON with manifest identity, per-item checks, manual coding-review status, and partial outcomes. A shared GUI reader and strict paired comparison are not implemented yet; do not describe report production as end-to-end GUI comparison.

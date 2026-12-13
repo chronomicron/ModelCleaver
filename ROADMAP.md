@@ -29,6 +29,14 @@ That result depends on building backward through these capabilities:
 
 The existing phases below provide the implementation order for this dependency chain. Build and validate the measurement foundation before spending more time on a larger optimization sweep.
 
+## Current benchmark-tool status
+
+- **Load & Fit:** the standalone `mc-fit` CLI collects or replays `mc-models` snapshots and writes versioned JSON. A local pilot set covers an unloaded baseline, Qwen 3.5, and Qwen 4; those reports were saved under `/tmp` and are not repository fixtures. The Benchmarks page does not yet launch `mc-fit`, and the CLI does not time model starts. Request-to-ready duration, progress when exposed, and ready/failed/stopped/timed-out/still-loading outcomes are specified in [Benchmark_methods_1.md](Benchmark_methods_1.md) for a future startup-attempt collector.
+- **Speed:** `mc-speed` imports llama-bench JSON, can run an owned llama-bench process, and can capture a warm-up plus a fixed pilot from an already-ready endpoint. The standalone report is not yet the Benchmarks page's reader.
+- **Quality:** `mc-quality` runs the packaged smoke suite or scores saved pilot answers offline. Strict paired comparison and a GUI reader for standalone reports remain planned.
+
+The three CLIs produce versioned JSON and can be run independently of the GUI. Service startup/stopping remains owned by Services; the evaluators do not control external runtimes.
+
 ## Phase 0 — Lock down the experiment questions
 
 **Purpose:** Decide what counts as a useful result before building automation.
@@ -110,6 +118,7 @@ For each device, the usable budget is determined by observed inference runs at a
 - Hardware profile ID, device mapping, split settings, and CPU/KV offload status
 - Context, prompt/generation lengths, batch settings, and KV-cache type/location
 - Peak VRAM per GPU, system RAM peak, and method/sampling interval used to collect memory
+- Model start-request-to-ready duration and terminal outcome for each attempted load; distinguish a completed load from failed, stopped, timed-out, or still-loading observations, and keep a timeout as a lower bound. Separate cold start from warm file-cache reload when the condition is known.
 - Prompt-processing tokens/sec, generation tokens/sec, and time-to-first-token when available
 - Warmups, repeat count, fixed task prompts, quality scores, and relevant raw outputs/logs
 - Evaluation-item manifest hash, scorer/validator version, process/run IDs, and whether memory/speed observations are process-specific, runtime-reported, or whole-device samples. For telemetry, retain device UUID, measurement phase, sample interval, and timestamps.
