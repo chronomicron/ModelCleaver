@@ -1024,7 +1024,7 @@ class ServicesPage(QWidget):
         """Return the current structured state for all configured catalog services."""
         return [self.runtime_state(spec["id"], refresh=refresh) for spec in SERVICE_CATALOG]
 
-    def benchmark_server_candidates(self) -> list[dict[str, str]]:
+    def benchmark_server_candidates(self) -> list[dict]:
         """Return ready local OpenAI-compatible services and their advertised model IDs."""
         candidates: list[dict[str, str]] = []
         for spec in SERVICE_CATALOG:
@@ -1046,10 +1046,12 @@ class ServicesPage(QWidget):
             if not model_ids:
                 continue
             candidates.append({
+                "service_id": spec["id"],
                 "service": spec["name"],
                 "url": chat_url,
                 "model_id": model_ids[0] if len(model_ids) == 1 else "",
                 "model_ids": ", ".join(model_ids),
+                "models": model_ids,
             })
         return candidates
 

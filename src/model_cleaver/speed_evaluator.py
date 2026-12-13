@@ -14,6 +14,7 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 import json
 import os
 from pathlib import Path
+import signal
 import statistics
 import subprocess
 import sys
@@ -328,6 +329,42 @@ def _write_atomic(path: Path, result: dict[str, Any]) -> None:
             temporary.unlink()
         except FileNotFoundError:
             pass
+
+
+def _interrupted_result(config: dict[str, Any], config_bytes: bytes, config_path: Path, output_path: Path) -> dict[str, Any]:
+    """Write a small identity-bearing result when cancellation interrupts a run."""
+    selection = config.get("selection", {})
+    execution: dict[str, Any] = {
+        "mode": config.get("mode"),
+        "run_label": config.get("run_label"),
+        "result_path": str(output_path),
+        "cancellation": "owned run interrupted; any partial raw output remains beside the result",
+    }
+    if config.get("mode") == "llama-bench":
+        execution["requested_artifact_path"] = selection.get("path")
+        execution["raw_stdout_path"] = str(output_path.with_name(output_path.name + ".llama-bench.stdout.json"))
+        execution["raw_stderr_path"] = str(output_path.with_name(output_path.name + ".llama-bench.stderr.log"))
+    return {
+        "schema_version": RESULT_SCHEMA_VERSION,
+        "result_schema": {"name": "model_cleaver.speed_result", "version": RESULT_SCHEMA_VERSION},
+        "run_id": str(uuid.uuid4()),
+        "status": "interrupted",
+        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "config": {"schema_version": CONFIG_SCHEMA_VERSION, "path": str(config_path), "sha256": hashlib.sha256(config_bytes).hexdigest()},
+        "selection": {
+            "runtime_model_id": selection.get("runtime_model_id"),
+            "artifact_path": selection.get("path"),
+            "requested_artifact_path": selection.get("path"),
+            "family": selection.get("family"),
+            "variant": selection.get("variant"),
+        },
+        "runtime": {"name": (config.get("runtime") or {}).get("name", "llama.cpp llama-bench"), "status": "interrupted"},
+        "execution": execution,
+        "tests": [],
+        "response_capture": {"status": "interrupted", "records": [], "warmup": None},
+        "timing_limits": {"time_to_first_token": {"value": None, "reason": "Run was interrupted before a complete report was produced."}},
+        "limitations": ["The run was interrupted; only completed checkpoint data and retained raw output are available."],
+    }
 
 
 def _load_endpoint_auth(config: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
@@ -939,6 +976,12 @@ def _summary(result: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # QProcess.terminate() sends SIGTERM on Linux. Convert it to the same controlled
+    # cancellation path as Ctrl-C so an owned llama-bench child is stopped cleanly.
+    if hasattr(signal, "SIGTERM"):
+        def cancel_on_sigterm(_signum, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, cancel_on_sigterm)
     parser = argparse.ArgumentParser(prog="mc-speed", description="Capture a local endpoint pilot, run llama-bench, or import saved llama-bench JSON.", epilog="Exit codes: 0=completed report; 2=invalid config/source; 3=endpoint/benchmark failure with partial evidence; 4=result write failed; 130=interrupted with checkpoint.")
     parser.add_argument("--config", required=True, type=Path, help="Version 1 JSON setup file")
     parser.add_argument("--input", type=Path, help="Override source JSON path")
@@ -971,7 +1014,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"mc-speed: endpoint setup failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 2
         except KeyboardInterrupt:
-            print(f"mc-speed: interrupted; latest checkpoint is {output_path}", file=sys.stderr)
+            result = _interrupted_result(config, config_bytes, config_path, output_path)
+            try:
+                _write_atomic(output_path, result)
+            except OSError as exc:
+                print(f"mc-speed: interruption report write failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return 4
+            if args.json:
+                print(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
+            print(f"mc-speed: interrupted; partial data is retained at {output_path}", file=sys.stderr)
             return 130
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
@@ -1007,6 +1058,17 @@ def main(argv: list[str] | None = None) -> int:
             raw_value = json.loads(source_bytes.decode("utf-8"))
             rows = _validate_rows(raw_value)
             source_path = Path(run_info["raw_stdout_path"])
+        except KeyboardInterrupt:
+            result = _interrupted_result(config, config_bytes, config_path, output_path)
+            try:
+                _write_atomic(output_path, result)
+            except OSError as exc:
+                print(f"mc-speed: interruption report write failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return 4
+            if args.json:
+                print(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
+            print(f"mc-speed: interrupted; partial raw output is retained beside {output_path}", file=sys.stderr)
+            return 130
         except OSError as exc:
             print(f"mc-speed: could not run or save llama-bench output: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 4
@@ -1029,6 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
         result["manifest"] = manifest_link
     if run_info is not None:
         result["execution"].update(run_info)
+        result["execution"]["run_label"] = config.get("run_label")
         result["execution"]["runtime_lifecycle_actions"] = "runs an owned llama-bench child; does not control external runtime services"
         result["execution"]["effective_workload"] = {"depth_tokens": 0, "concurrency": 1, "warmup": "backend-default", **config["workload"]}
         result["execution"]["effective_settings"] = config.get("settings", {})

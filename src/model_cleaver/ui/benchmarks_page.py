@@ -1,22 +1,29 @@
-"""Benchmark setup and execution UI for llama-bench speed runs and fixed quality tasks
-against a running local chat endpoint. Uses Qt process APIs for asynchronous output,
-stop handling, and run-record/log files under application data; it does not download
-models or change their weights. GPU selection is supplied by the Hardware page.
+"""Prepare and launch standalone speed/quality evaluators from the Benchmarks page.
+
+Speed measurements are owned by the Qt-independent ``mc-speed`` CLI; this widget
+writes its config, runs it asynchronously, validates its JSON result, and keeps each
+run's raw output inspectable. Existing fixed-task checks still use their current
+runner. Nothing here downloads models or changes weights. GPU selection comes from
+the Hardware page.
 Entry point: `BenchmarksPage`; instantiated by `MainWindow` and supplied selected GPU IDs and service candidates.
 Version history: see Git history for this file."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import statistics
 import sys
+import uuid
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, QTimer, Qt, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -81,6 +88,11 @@ class BenchmarksPage(QWidget):
         self._record_path: Path | None = None
         self._log_path: Path | None = None
         self._record: dict = {}
+        self._stream_buffers = {False: "", True: ""}
+        self._speed_config_path: Path | None = None
+        self._speed_result_path: Path | None = None
+        self._speed_config_sha256 = ""
+        self._latest_run_dir: Path | None = None
         self._activity_label = ""
         self._stop_requested = False
         self._cpu_throttle_timer = QTimer(self)
@@ -95,6 +107,8 @@ class BenchmarksPage(QWidget):
         settings = profile.extra_settings.get("benchmark_settings", {})
         if not isinstance(settings, dict):
             settings = {}
+        self._preferred_speed_endpoint_service_id = str(settings.get("speed_endpoint_service_id", ""))
+        self._preferred_speed_endpoint_model_id = str(settings.get("speed_endpoint_model_id", ""))
 
         outer_layout = QVBoxLayout(self)
         scroll_area = QScrollArea()
@@ -144,6 +158,12 @@ class BenchmarksPage(QWidget):
         model_row.addWidget(refresh_models)
         speed_form.addRow("GGUF model", model_row)
 
+        self.speed_endpoint_combo = QComboBox()
+        self.speed_endpoint_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.speed_endpoint_combo.setMinimumContentsLength(44)
+        self.speed_endpoint_combo.setToolTip("Only endpoints whose local service and exact model ID were detected as ready are listed.")
+        speed_form.addRow("Verified ready endpoint model", self.speed_endpoint_combo)
+
         self.run_label = QComboBox()
         self.run_label.setEditable(True)
         self.run_label.addItems(["baseline", "candidate"])
@@ -182,6 +202,17 @@ class BenchmarksPage(QWidget):
         self.run_speed_button.setObjectName("startButton")
         self.run_speed_button.clicked.connect(self.run_speed_benchmark)
         speed_layout.addWidget(self.run_speed_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.run_endpoint_speed_button = QPushButton("Capture 10-question endpoint pilot")
+        self.run_endpoint_speed_button.clicked.connect(self.run_endpoint_speed_capture)
+        self.run_endpoint_speed_button.setToolTip("Uses mc-speed against an already-ready local endpoint and saves the same responses for offline quality scoring.")
+        speed_layout.addWidget(self.run_endpoint_speed_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.speed_result_label = QLabel("No mc-speed report loaded in this session.")
+        self.speed_result_label.setWordWrap(True)
+        speed_layout.addWidget(self.speed_result_label)
+        self.open_speed_run_button = QPushButton("Open speed run history folder")
+        self.open_speed_run_button.setEnabled(False)
+        self.open_speed_run_button.clicked.connect(self._open_latest_speed_run)
+        speed_layout.addWidget(self.open_speed_run_button, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addWidget(speed_box)
 
         quality_box = QGroupBox("Fixed task checks · active local model")
@@ -228,6 +259,7 @@ class BenchmarksPage(QWidget):
         layout.addStretch(1)
 
         self.refresh_models()
+        self._refresh_speed_endpoint_choices([])
         self._set_running(False)
         scroll_area.setWidget(content)
         outer_layout.addWidget(scroll_area)
@@ -274,6 +306,9 @@ class BenchmarksPage(QWidget):
         self.gpu_layers.setValue(self._setting_int(settings, "gpu_layers", self.gpu_layers.value()))
         self.cuda_devices.setText(str(settings.get("cuda_devices", self.cuda_devices.text())))
         self.tensor_split.setText(str(settings.get("tensor_split", self.tensor_split.text())))
+        self._preferred_speed_endpoint_service_id = str(settings.get("speed_endpoint_service_id", ""))
+        self._preferred_speed_endpoint_model_id = str(settings.get("speed_endpoint_model_id", ""))
+        self._restore_speed_endpoint_choice(settings.get("speed_endpoint_service_id"), settings.get("speed_endpoint_model_id"))
         self.server_url.setText(str(settings.get("server_url", self.server_url.text())))
         self.loaded_model_label.setText(str(settings.get("loaded_model_label", self.loaded_model_label.text())))
         self.server_model_id.setText(str(settings.get("server_model_id", self.server_model_id.text())))
@@ -288,6 +323,7 @@ class BenchmarksPage(QWidget):
 
     def detect_active_server(self) -> None:
         candidates = self._server_candidates() if self._server_candidates else []
+        self._refresh_speed_endpoint_choices(candidates)
         if len(candidates) == 1:
             candidate = candidates[0]
             if not self._server_url_manually_edited or self.server_url.text().strip() == self._auto_server_url:
@@ -311,6 +347,49 @@ class BenchmarksPage(QWidget):
             self.server_detection_label.setText(f"Several services are ready: {names}. Choose the endpoint to benchmark.")
             return
         self.server_detection_label.setText("No ready managed OpenAI-compatible model service detected. Start one on Services, or enter its endpoint.")
+
+    def _refresh_speed_endpoint_choices(self, candidates: list[dict] | None = None) -> None:
+        if candidates is None:
+            candidates = self._server_candidates() if self._server_candidates else []
+        previous = self.speed_endpoint_combo.currentData() if hasattr(self, "speed_endpoint_combo") else None
+        self.speed_endpoint_combo.clear()
+        for candidate in candidates:
+            model_ids = candidate.get("models")
+            if not isinstance(model_ids, list):
+                model_ids = [candidate.get("model_id")] if candidate.get("model_id") else []
+            for model_id in model_ids:
+                if not isinstance(model_id, str) or not model_id:
+                    continue
+                selection = {**candidate, "selected_model_id": model_id}
+                self.speed_endpoint_combo.addItem(f"{candidate.get('service', 'Local service')} · {model_id}", selection)
+        if self.speed_endpoint_combo.count() == 0:
+            self.speed_endpoint_combo.addItem("No verified ready endpoint model detected", None)
+            self.speed_endpoint_combo.setEnabled(False)
+        else:
+            self.speed_endpoint_combo.setEnabled(True)
+            desired = (
+                previous.get("service_id"), previous.get("selected_model_id")
+            ) if isinstance(previous, dict) else (
+                self._preferred_speed_endpoint_service_id, self._preferred_speed_endpoint_model_id
+            )
+            for index in range(self.speed_endpoint_combo.count()):
+                current = self.speed_endpoint_combo.itemData(index)
+                if current and (current.get("service_id"), current.get("selected_model_id")) == desired:
+                    self.speed_endpoint_combo.setCurrentIndex(index)
+                    break
+        if hasattr(self, "run_endpoint_speed_button"):
+            self.run_endpoint_speed_button.setEnabled(self._process is None and self.speed_endpoint_combo.isEnabled())
+
+    def _restore_speed_endpoint_choice(self, service_id: object, model_id: object) -> None:
+        if not isinstance(service_id, str) or not isinstance(model_id, str):
+            return
+        self._preferred_speed_endpoint_service_id = service_id
+        self._preferred_speed_endpoint_model_id = model_id
+        for index in range(self.speed_endpoint_combo.count()):
+            current = self.speed_endpoint_combo.itemData(index)
+            if current and (current.get("service_id"), current.get("selected_model_id")) == (service_id, model_id):
+                self.speed_endpoint_combo.setCurrentIndex(index)
+                return
 
     def _browse_binary(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose llama-bench executable", str(Path.home()))
@@ -349,6 +428,7 @@ class BenchmarksPage(QWidget):
             self.status_label.setText(f"Could not create the benchmark output folder: {exc}")
             return False
         self._stop_requested = False
+        self._stream_buffers = {False: "", True: ""}
         self._record_path = run_dir / "run.json"
         self._log_path = run_dir / "output.log"
         self._record = {
@@ -472,40 +552,206 @@ class BenchmarksPage(QWidget):
             self.status_label.setText("Choose a discovered GGUF model. Scan local folders on the Models page first.")
             return
         label = self.run_label.currentText().strip() or "run"
-        arguments = [
-            "-m", str(Path(model_path).resolve()),
-            "-p", str(self.prompt_tokens.value()),
-            "-n", str(self.output_tokens.value()),
-            "-r", str(self.repeats.value()),
-            "-ngl", str(self.gpu_layers.value()),
-        ]
         split = self.tensor_split.text().strip()
-        if split:
-            arguments.extend(["-ts", split])
         selected_uuids = list(self._selected_gpu_uuids()) if self._selected_gpu_uuids else []
         devices = self.cuda_devices.text().strip()
         if not devices and selected_uuids:
             devices = ",".join(selected_uuids)
-        environment = {"CUDA_VISIBLE_DEVICES": devices} if devices else None
-        stat = Path(model_path).stat()
-        self._record = {
-            "model": {"path": str(Path(model_path).resolve()), "file_size_bytes": stat.st_size, "modified_ns": stat.st_mtime_ns},
+        model = next((item for item in self.profile.discovered_models if str(item.get("path", "")) == str(model_path)), {})
+        exact_path = str(Path(model_path).resolve())
+        config = {
+            "schema_version": 1,
+            "mode": "llama-bench",
+            "selection": {
+                "kind": "file",
+                "path": exact_path,
+                "family": model.get("model_name") or model.get("name") or Path(model_path).stem,
+                "variant": model.get("name") or Path(model_path).name,
+            },
+            "runtime": {"executable": str(binary.resolve())},
             "workload": {
                 "prompt_tokens": self.prompt_tokens.value(),
                 "generation_tokens": self.output_tokens.value(),
+                "depth_tokens": 0,
                 "repeats": self.repeats.value(),
-                "gpu_layers": self.gpu_layers.value(),
-                "tensor_split": split or None,
-                "visible_cuda_devices": devices or "runtime default",
+                "concurrency": 1,
+                "warmup": "backend-default",
+            },
+            "settings": {"gpu_layers": self.gpu_layers.value()},
+            "run_label": "pending-run-id",
+            "human_output": True,
+        }
+        if split:
+            config["settings"]["tensor_split"] = split
+        if devices:
+            config["settings"]["visible_cuda_devices"] = devices
+        stat = Path(model_path).stat()
+        self._launch_speed_cli(
+            config,
+            "llama-bench",
+            label,
+            {
+                "selection": config["selection"],
+                "model": {"path": exact_path, "file_size_bytes": stat.st_size, "modified_ns": stat.st_mtime_ns},
                 "profile_selected_gpu_uuids": selected_uuids,
             },
+        )
+
+    def run_endpoint_speed_capture(self) -> None:
+        # Refresh this read-only inventory before making a choice; only verified ready
+        # services and exact API-reported model IDs are eligible for the capture mode.
+        candidates = self._server_candidates() if self._server_candidates else []
+        self._refresh_speed_endpoint_choices(candidates)
+        selection = self.speed_endpoint_combo.currentData()
+        if not isinstance(selection, dict):
+            self.status_label.setText("No verified ready local endpoint/model is available. Start and verify one in Services, then refresh detection.")
+            return
+        selected_id = selection.get("selected_model_id")
+        service_id = selection.get("service_id")
+        if not isinstance(selected_id, str) or not selected_id or not isinstance(service_id, str):
+            self.status_label.setText("The selected endpoint does not have a verified exact model ID.")
+            return
+        chat_url = selection.get("url", "")
+        if not isinstance(chat_url, str) or not chat_url.startswith("http://127.0.0.1:"):
+            self.status_label.setText("Only verified loopback endpoints are supported by mc-speed endpoint capture.")
+            return
+        base = chat_url.split("/v1/chat/completions", 1)[0]
+        if service_id == "ollama":
+            runtime = {"name": selection.get("service", "Ollama"), "endpoint": base + "/api/chat", "protocol": "ollama-chat", "models_endpoint": base + "/api/ps"}
+        else:
+            runtime = {"name": selection.get("service", "Local service"), "endpoint": chat_url, "protocol": "openai-chat-completions"}
+        manifest = Path(__file__).resolve().parents[3] / "benchmarks" / "pilots" / "qwen_deployment_pilot_v1.json"
+        if not manifest.is_file():
+            self.status_label.setText("The shared ten-question pilot manifest is unavailable in this checkout.")
+            return
+        config = {
+            "schema_version": 1,
+            "mode": "endpoint",
+            "manifest_path": str(manifest),
+            "selection": {"family": None, "variant": selected_id, "runtime_model_id": selected_id},
+            "runtime": runtime,
+            "timeout_seconds": 900,
+            "run_label": "pending-run-id",
+            "human_output": True,
         }
-        details = self._record.copy()
-        if not self._begin_process(str(binary.resolve()), arguments, "llama-bench", label, environment):
+        self._launch_speed_cli(
+            config,
+            "endpoint",
+            selected_id,
+            {"service_id": service_id, "service": selection.get("service"), "model_id": selected_id, "endpoint": runtime["endpoint"]},
+        )
+
+    def _launch_speed_cli(self, config: dict, mode: str, label: str, metadata: dict) -> None:
+        try:
+            run_dir = self._run_directory("speed", label)
+            self._latest_run_dir = run_dir
+            self._speed_config_path = run_dir / "mc-speed-config.json"
+            self._speed_result_path = run_dir / "speed-result.json"
+            run_label = run_dir.name
+            config["run_label"] = run_label
+            config["output_path"] = str(self._speed_result_path)
+            config_bytes = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            self._speed_config_path.write_bytes(config_bytes)
+            self._speed_config_sha256 = hashlib.sha256(config_bytes).hexdigest()
+        except (OSError, TypeError, ValueError) as exc:
+            self.status_label.setText(f"Could not prepare mc-speed run configuration: {exc}")
+            return
+        arguments = ["-m", "model_cleaver.speed_evaluator", "--config", str(self._speed_config_path), "--output", str(self._speed_result_path)]
+        details = {
+            "mode": mode,
+            "config_path": str(self._speed_config_path),
+            "config_sha256": self._speed_config_sha256,
+            "result_path": str(self._speed_result_path),
+            "run_label": run_label,
+            **metadata,
+        }
+        if not self._begin_process(sys.executable, arguments, "mc-speed", label, run_dir=run_dir):
             return
         self._record.update(details)
-        self._save_record()
         self._save_benchmark_settings()
+
+    def _validated_speed_result(self) -> dict:
+        if self._speed_result_path is None or self._speed_config_path is None:
+            raise ValueError("mc-speed run paths were not recorded")
+        result = json.loads(self._speed_result_path.read_text(encoding="utf-8"))
+        expected_schema = {"name": "model_cleaver.speed_result", "version": 1}
+        if not isinstance(result, dict) or result.get("result_schema") != expected_schema or result.get("schema_version") != 1:
+            raise ValueError("result schema/version is missing or unsupported")
+        if result.get("status") not in {"completed", "partial_failed", "preflight_failed", "identity_changed", "identity_end_unavailable", "running", "interrupted"}:
+            raise ValueError("result terminal status is missing or unrecognized")
+        try:
+            uuid.UUID(result.get("run_id", ""))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("result run ID is missing or invalid") from exc
+        config_record = result.get("config", {})
+        execution = result.get("execution", {})
+        selection = result.get("selection", {})
+        if not all(isinstance(value, dict) for value in (config_record, execution, selection)):
+            raise ValueError("result config, execution, and selection sections must be objects")
+        if Path(str(config_record.get("path", ""))).resolve(strict=False) != self._speed_config_path.resolve(strict=False):
+            raise ValueError("result config path does not match this run")
+        if config_record.get("sha256") != self._speed_config_sha256:
+            raise ValueError("result config digest does not match the saved run config")
+        if execution.get("run_label") != self._record.get("run_label"):
+            raise ValueError("result run label does not match this GUI run directory")
+        expected_mode = self._record.get("mode")
+        if execution.get("mode") != expected_mode:
+            raise ValueError("result measurement mode does not match the launched mode")
+        if Path(str(execution.get("result_path", ""))).resolve(strict=False) != self._speed_result_path.resolve(strict=False):
+            raise ValueError("result output path does not match this GUI run")
+        expected_selection = self._record.get("selection", {})
+        if self._record.get("mode") == "endpoint":
+            if selection.get("runtime_model_id") != self._record.get("model_id"):
+                raise ValueError("result model ID does not match the selected endpoint model")
+            capture = result.get("response_capture", {})
+            if not isinstance(capture, dict) or not isinstance(capture.get("records"), list):
+                raise ValueError("endpoint result is missing response records")
+        else:
+            exact_path = str(Path(expected_selection.get("path", "")).resolve(strict=False))
+            if selection.get("artifact_path") != exact_path or selection.get("requested_artifact_path", execution.get("requested_artifact_path")) != exact_path:
+                raise ValueError("result artifact path does not match the selected GGUF")
+            if not isinstance(result.get("tests"), list) or any(not isinstance(item, dict) for item in result["tests"]):
+                raise ValueError("llama-bench result has an invalid tests section")
+        return result
+
+    @staticmethod
+    def _speed_result_summary(result: dict) -> str:
+        if result.get("execution", {}).get("mode") == "endpoint":
+            model_id = result.get("selection", {}).get("runtime_model_id") or "model identity unavailable"
+            records = [item for item in result.get("response_capture", {}).get("records", []) if item.get("status") == "completed"]
+            def mean(values: list[float]) -> str:
+                return f"{statistics.fmean(values):.2f}" if values else "unavailable"
+            prefill = [item.get("timing", {}).get("runtime_prompt_tokens_per_second") for item in records]
+            decode = [item.get("timing", {}).get("runtime_decode_tokens_per_second") for item in records]
+            latency = [item.get("client_end_to_end_seconds") for item in records]
+            first_content = [item.get("timing", {}).get("time_to_first_content_seconds") for item in records]
+            prefill = [value for value in prefill if isinstance(value, (int, float))]
+            decode = [value for value in decode if isinstance(value, (int, float))]
+            latency = [value for value in latency if isinstance(value, (int, float))]
+            first_content = [value for value in first_content if isinstance(value, (int, float))]
+            count = result.get("summary", {}).get("pilot_requests_scheduled", 10)
+            return (
+                f"Endpoint model {model_id} · runtime-reported prefill: {mean(prefill)} tok/s · runtime-reported decode: {mean(decode)} tok/s. "
+                f"Client end-to-end mean: {mean(latency)} s · first content mean: {mean(first_content)} s (chunk arrival; not necessarily TTFT). "
+                f"Completed answers: {len(records)}/{count}."
+            )
+        tests = result.get("tests", [])
+        artifact = result.get("selection", {}).get("artifact_path")
+        model_name = Path(artifact).name if isinstance(artifact, str) and artifact else "artifact identity unavailable"
+        def row_summary(test_type: str) -> str:
+            row = next((item for item in tests if item.get("test_type") == test_type), None)
+            row_data = row.get("summary", {}) if row else {}
+            rate = row_data.get("reported_mean_tokens_per_second")
+            if not isinstance(rate, (int, float)):
+                rate = row_data.get("sample_mean_tokens_per_second")
+            count = row.get("summary", {}).get("attempted_samples") if row else None
+            return f"{rate:.2f} tok/s ({count} samples)" if isinstance(rate, (int, float)) else "unavailable"
+        return f"Artifact {model_name} · Prefill: {row_summary('prompt_processing')} · decode: {row_summary('generation')} · TTFT: unavailable for llama-bench."
+
+    def _open_latest_speed_run(self) -> None:
+        if self._latest_run_dir is not None:
+            history = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "benchmarks"
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(history)))
 
     def run_quality_checks(self) -> None:
         endpoint = self.server_url.text().strip()
@@ -548,6 +794,7 @@ class BenchmarksPage(QWidget):
         self._save_benchmark_settings()
 
     def _save_benchmark_settings(self) -> None:
+        endpoint = self.speed_endpoint_combo.currentData()
         self.profile.extra_settings["benchmark_settings"] = {
             "llama_bench_path": self.llama_bench_path.text().strip(),
             "run_label": self.run_label.currentText(),
@@ -557,6 +804,8 @@ class BenchmarksPage(QWidget):
             "gpu_layers": self.gpu_layers.value(),
             "cuda_devices": self.cuda_devices.text().strip(),
             "tensor_split": self.tensor_split.text().strip(),
+            "speed_endpoint_service_id": endpoint.get("service_id") if isinstance(endpoint, dict) else "",
+            "speed_endpoint_model_id": endpoint.get("selected_model_id") if isinstance(endpoint, dict) else "",
             "server_url": self.server_url.text().strip(),
             "loaded_model_label": self.loaded_model_label.text().strip(),
             "server_model_id": self.server_model_id.text().strip(),
@@ -573,11 +822,35 @@ class BenchmarksPage(QWidget):
         if self._log_path is not None:
             with self._log_path.open("a", encoding="utf-8") as output:
                 output.write(text)
+        buffered = self._stream_buffers[is_error] + text
+        lines = buffered.split("\n")
+        self._stream_buffers[is_error] = lines.pop()
+        for line in lines:
+            self._display_output_line(line.rstrip("\r"), is_error)
+
+    def _flush_output_buffers(self) -> None:
+        for is_error, line in tuple(self._stream_buffers.items()):
+            self._stream_buffers[is_error] = ""
+            if line:
+                self._display_output_line(line.rstrip("\r"), is_error)
+
+    def _display_output_line(self, line: str, is_error: bool) -> None:
+        if self._record.get("kind") == "mc-speed" and is_error:
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, TypeError):
+                event = None
+            if isinstance(event, dict) and event.get("phase") in {"warmup", "pilot_request"}:
+                if event.get("phase") == "warmup":
+                    self.status_label.setText("mc-speed · excluded warm-up · awaiting runtime response…")
+                else:
+                    self.status_label.setText(
+                        f"mc-speed · {event.get('item_id', 'pilot item')} · {event.get('completed', 0)}/{event.get('total', 10)} · {event.get('status', 'running')}"
+                    )
         if self._log_message:
             prefix = "[benchmark stderr] " if is_error else "[benchmark] "
-            for line in text.splitlines():
-                if line:
-                    self._log_message(prefix + line)
+            if line:
+                self._log_message(prefix + line)
 
     def _process_error(self, process: QProcess, error) -> None:
         if process is not self._process or error != QProcess.ProcessError.FailedToStart:
@@ -589,12 +862,33 @@ class BenchmarksPage(QWidget):
             return
         self._read_output(process, False)
         self._read_output(process, True)
+        self._flush_output_buffers()
         ok = exit_status == QProcess.ExitStatus.NormalExit and exit_code == 0
         status = "stopped" if self._stop_requested else ("completed" if ok else "failed")
         self._finish_record(status, exit_code, "" if ok or self._stop_requested else f"Process exit status: {exit_status}")
 
     def _finish_record(self, status: str, exit_code: int | None, error: str) -> None:
         self._stop_cpu_thermal_monitor()
+        speed_summary = ""
+        if self._record.get("kind") == "mc-speed":
+            try:
+                result = self._validated_speed_result()
+                self._record["cli_run_id"] = result["run_id"]
+                self._record["cli_status"] = result["status"]
+                speed_summary = self._speed_result_summary(result)
+                if status == "completed" and result.get("status") == "completed":
+                    self.speed_result_label.setText(f"Completed · {speed_summary} Result: {self._speed_result_path}")
+                elif status == "stopped":
+                    self.speed_result_label.setText(f"Cancelled · partial report retained · {speed_summary} Result: {self._speed_result_path}")
+                else:
+                    status = "partial_report" if result.get("status") != "completed" else "invalid_completion"
+                    error = error or f"mc-speed reported status {result.get('status')}; the report is retained for inspection."
+                    self.speed_result_label.setText(f"Not completed · mc-speed status: {result.get('status')} · {speed_summary} Result: {self._speed_result_path}")
+            except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError, ValueError) as exc:
+                status = "invalid_result" if status == "completed" else status
+                error = f"mc-speed result could not be validated: {exc}"
+                self.speed_result_label.setText(f"Result not accepted: {error} Saved run data: {self._record_path}")
+            self.open_speed_run_button.setEnabled(self._latest_run_dir is not None)
         self._record["status"] = status
         self._record["finished_utc"] = _utc_now()
         self._record["exit_code"] = exit_code
@@ -614,6 +908,8 @@ class BenchmarksPage(QWidget):
                 summary = f" Automated criteria: {passed}/{total}; {manual} task(s) need manual review."
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 pass
+        if speed_summary and not summary:
+            summary = f" {speed_summary}"
         self.status_label.setText(f"{status.replace('_', ' ').capitalize()}.{summary} Run record: {path}")
         if self._activity_finished:
             self._activity_finished(f"Benchmark {status}. Run record saved: {path}{summary}")
@@ -632,10 +928,11 @@ class BenchmarksPage(QWidget):
         self._stop_requested = True
         self.status_label.setText("Stopping benchmark process…")
         process.terminate()
-        QTimer.singleShot(5000, lambda p=process: p.kill() if p.state() != QProcess.ProcessState.NotRunning else None)
+        QTimer.singleShot(8000, lambda p=process: p.kill() if p.state() != QProcess.ProcessState.NotRunning else None)
 
     def _set_running(self, running: bool) -> None:
         self.run_speed_button.setEnabled(not running)
+        self.run_endpoint_speed_button.setEnabled(not running and self.speed_endpoint_combo.isEnabled())
         self.run_quality_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
 
