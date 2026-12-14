@@ -29,6 +29,8 @@ from urllib.request import Request, urlopen
 import uuid
 from typing import Any
 
+from model_cleaver.output_safety import validate_output_destinations
+
 CONFIG_SCHEMA_VERSION = 1
 RESULT_SCHEMA_VERSION = 1
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -889,10 +891,12 @@ def _run_llama_bench(config: dict[str, Any], result_path: Path) -> tuple[bytes, 
         raise ValueError(f"model artifact is missing: {model_path}")
     workload = config["workload"]
     settings = config.get("settings", {})
+    # This build's help defines -o as stdout and -oe as stderr; JSON is parsed
+    # from the stdout file while stderr remains a separate diagnostic log.
     command = [
         str(executable), "-m", str(model_path),
         "-p", str(workload["prompt_tokens"]), "-n", str(workload["generation_tokens"]),
-        "-r", str(workload["repeats"]), "-oe", "json",
+        "-r", str(workload["repeats"]), "-o", "json",
     ]
     if workload.get("depth_tokens", 0):
         command.extend(["-d", str(workload["depth_tokens"])])
@@ -941,8 +945,14 @@ def _run_llama_bench(config: dict[str, Any], result_path: Path) -> tuple[bytes, 
     elapsed = time.monotonic() - started
     with stdout_path.open("rb") as stream:
         raw = stream.read(MAX_SOURCE_BYTES + 1)
+    stderr_hash = hashlib.sha256()
     with stderr_path.open("rb") as stream:
-        stderr_tail = stream.read(MAX_SOURCE_BYTES + 1)
+        while chunk := stream.read(1024 * 1024):
+            stderr_hash.update(chunk)
+        stream.seek(0, os.SEEK_END)
+        stderr_size = stream.tell()
+        stream.seek(max(0, stderr_size - 8192), os.SEEK_SET)
+        stderr_tail = stream.read()
     if len(raw) > MAX_SOURCE_BYTES:
         raise ValueError(f"llama-bench JSON output exceeds the {MAX_SOURCE_BYTES // (1024 * 1024)} MiB limit; raw output retained at {stdout_path}")
     run = {
@@ -954,7 +964,8 @@ def _run_llama_bench(config: dict[str, Any], result_path: Path) -> tuple[bytes, 
         "raw_stdout_path": str(stdout_path),
         "raw_stdout_sha256": hashlib.sha256(raw).hexdigest(),
         "raw_stderr_path": str(stderr_path),
-        "raw_stderr_sha256": hashlib.sha256(stderr_tail).hexdigest(),
+        "raw_stderr_sha256": stderr_hash.hexdigest(),
+        "raw_stderr_sha256_scope": "entire file",
         "visible_cuda_devices": visible_devices,
     }
     if timed_out:
@@ -1006,6 +1017,34 @@ def main(argv: list[str] | None = None) -> int:
         output_path = Path(config["output_path"])
     else:
         output_path = Path.cwd() / f"mc-speed-result-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.json"
+    input_paths: list[tuple[str, str | Path | None]] = [("config", config_path)]
+    if config.get("input_path"):
+        input_paths.append(("configured llama-bench source JSON", config["input_path"]))
+    if args.input:
+        input_paths.append(("imported llama-bench source JSON", args.input))
+    if config.get("manifest_path"):
+        input_paths.append(("pilot manifest", config["manifest_path"]))
+    selection_config = config.get("selection")
+    if isinstance(selection_config, dict) and selection_config.get("path"):
+        input_paths.append(("selected model artifact", selection_config["path"]))
+    runtime_config = config.get("runtime")
+    if isinstance(runtime_config, dict) and runtime_config.get("executable"):
+        input_paths.append(("configured llama-bench executable", runtime_config["executable"]))
+    auth_config = config.get("auth")
+    key_file = auth_config.get("key_file") if isinstance(auth_config, dict) else None
+    if key_file:
+        input_paths.append(("configured credential key file", key_file))
+    output_paths: list[tuple[str, str | Path | None]] = [("result/checkpoint JSON", output_path)]
+    if config["mode"] == "llama-bench":
+        output_paths.extend([
+            ("llama-bench raw stdout", output_path.with_name(output_path.name + ".llama-bench.stdout.json")),
+            ("llama-bench raw stderr", output_path.with_name(output_path.name + ".llama-bench.stderr.log")),
+        ])
+    try:
+        validate_output_destinations(output_paths, input_paths)
+    except ValueError as exc:
+        print(f"mc-speed: unsafe output path: {exc}", file=sys.stderr)
+        return 2
     if config["mode"] == "endpoint":
         if args.input:
             parser.error("--input applies only to import mode")

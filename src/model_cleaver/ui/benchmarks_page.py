@@ -47,7 +47,13 @@ from PySide6.QtWidgets import (
 )
 
 from model_cleaver.profile import AppProfile
-from model_cleaver.benchmark_history import format_snapshot_details, scan_history
+from model_cleaver.benchmark_history import format_snapshot_details, scan_history, validate_run_report_binding
+from model_cleaver.quality_evaluator import (
+    _response_records,
+    _validate_manifest,
+    _validate_quality_result,
+    _validate_speed_identity,
+)
 
 
 MAX_QUALITY_SPEED_RESULT_BYTES = 8 * 1024 * 1024
@@ -504,6 +510,56 @@ class BenchmarksPage(QWidget):
                 self.speed_endpoint_combo.setCurrentIndex(index)
                 return
 
+    @staticmethod
+    def _speed_endpoint_runtime(selection: dict) -> dict | None:
+        """Build the exact local API configuration represented by one choice."""
+        service_id = selection.get("service_id")
+        chat_url = selection.get("url")
+        if not isinstance(service_id, str) or not isinstance(chat_url, str):
+            return None
+        if not chat_url.startswith("http://127.0.0.1:"):
+            return None
+        if service_id == "ollama":
+            protocol = selection.get("protocol", "ollama-chat")
+            if protocol != "ollama-chat":
+                return None
+            base = chat_url.split("/v1/chat/completions", 1)[0]
+            return {
+                "name": selection.get("service", "Ollama"),
+                "endpoint": base + "/api/chat",
+                "protocol": protocol,
+                "models_endpoint": selection.get("models_endpoint") or base + "/api/ps",
+            }
+        protocol = selection.get("protocol", "openai-chat-completions")
+        if protocol != "openai-chat-completions":
+            return None
+        return {
+            "name": selection.get("service", "Local service"),
+            "endpoint": chat_url,
+            "protocol": protocol,
+            **({"models_endpoint": selection["models_endpoint"]} if isinstance(selection.get("models_endpoint"), str) and selection["models_endpoint"] else {}),
+        }
+
+    @classmethod
+    def _speed_endpoint_selection_identity(cls, selection: object) -> tuple | None:
+        """Return service, source/API URLs, protocol, and exact model ID."""
+        if not isinstance(selection, dict):
+            return None
+        service_id = selection.get("service_id")
+        chat_url = selection.get("url")
+        model_id = selection.get("selected_model_id")
+        runtime = cls._speed_endpoint_runtime(selection)
+        if not all(isinstance(value, str) and value for value in (service_id, chat_url, model_id)) or runtime is None:
+            return None
+        return (
+            service_id,
+            chat_url,
+            runtime["endpoint"],
+            runtime.get("models_endpoint", ""),
+            runtime["protocol"],
+            model_id,
+        )
+
     def _browse_binary(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose llama-bench executable", str(Path.home()))
         if path:
@@ -711,28 +767,37 @@ class BenchmarksPage(QWidget):
         )
 
     def run_endpoint_speed_capture(self) -> None:
-        # Refresh this read-only inventory before making a choice; only verified ready
-        # services and exact API-reported model IDs are eligible for the capture mode.
+        # Bind the action to the choice the user saw. Refresh may reorder candidates
+        # or select the first remaining row when the prior one disappears, so compare
+        # the complete service/API identity before allowing the run to continue.
+        selected_before_refresh = self.speed_endpoint_combo.currentData()
+        identity_before_refresh = self._speed_endpoint_selection_identity(selected_before_refresh)
         candidates = self._server_candidates() if self._server_candidates else []
         self._refresh_speed_endpoint_choices(candidates)
         selection = self.speed_endpoint_combo.currentData()
-        if not isinstance(selection, dict):
-            self.status_label.setText("No verified ready local endpoint/model is available. Start and verify one in Services, then refresh detection.")
+        identity_after_refresh = self._speed_endpoint_selection_identity(selection)
+        if identity_before_refresh is None or identity_after_refresh != identity_before_refresh:
+            # Do not let the combo's default first row become an implicit substitute.
+            self.speed_endpoint_combo.setCurrentIndex(-1)
+            if identity_before_refresh is None:
+                self.status_label.setText(
+                    "No endpoint/model was selected before refresh. Review the refreshed list and select the exact service, endpoint, protocol, and model ID before running."
+                )
+            else:
+                self.status_label.setText(
+                    "The selected endpoint/model disappeared or changed during refresh. "
+                    "Review the refreshed list and reselect the same service, endpoint, protocol, and exact model ID before running."
+                )
             return
         selected_id = selection.get("selected_model_id")
         service_id = selection.get("service_id")
         if not isinstance(selected_id, str) or not selected_id or not isinstance(service_id, str):
             self.status_label.setText("The selected endpoint does not have a verified exact model ID.")
             return
-        chat_url = selection.get("url", "")
-        if not isinstance(chat_url, str) or not chat_url.startswith("http://127.0.0.1:"):
+        runtime = self._speed_endpoint_runtime(selection)
+        if runtime is None:
             self.status_label.setText("Only verified loopback endpoints are supported by mc-speed endpoint capture.")
             return
-        base = chat_url.split("/v1/chat/completions", 1)[0]
-        if service_id == "ollama":
-            runtime = {"name": selection.get("service", "Ollama"), "endpoint": base + "/api/chat", "protocol": "ollama-chat", "models_endpoint": base + "/api/ps"}
-        else:
-            runtime = {"name": selection.get("service", "Local service"), "endpoint": chat_url, "protocol": "openai-chat-completions"}
         manifest = Path(__file__).resolve().parents[3] / "benchmarks" / "pilots" / "qwen_deployment_pilot_v1.json"
         if not manifest.is_file():
             self.status_label.setText("The shared ten-question pilot manifest is unavailable in this checkout.")
@@ -825,6 +890,9 @@ class BenchmarksPage(QWidget):
                 raise ValueError("result artifact path does not match the selected GGUF")
             if not isinstance(result.get("tests"), list) or any(not isinstance(item, dict) for item in result["tests"]):
                 raise ValueError("llama-bench result has an invalid tests section")
+        binding_issues = validate_run_report_binding(self._record, result, self._speed_result_path)
+        if binding_issues:
+            raise ValueError("run/report binding failed: " + "; ".join(binding_issues))
         return result
 
     @staticmethod
@@ -870,6 +938,20 @@ class BenchmarksPage(QWidget):
     def _benchmark_history_root() -> Path:
         return Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "benchmarks"
 
+    def _validate_speed_source_wrapper(self, selected: dict, speed: dict, result_path: Path) -> None:
+        record_path = Path(str(selected.get("record_path", ""))).expanduser()
+        record, _raw = _read_bounded_json(record_path, 256 * 1024, "benchmark run record")
+        if record.get("kind") != "mc-speed" or record.get("mode") != "endpoint":
+            raise ValueError("selected history wrapper is no longer an endpoint Speed run")
+        if record.get("status") != "completed" or record.get("cli_status") != "completed":
+            raise ValueError("selected history wrapper no longer accepts this evaluator result")
+        expected_id = selected.get("speed_run_id")
+        if expected_id and record.get("cli_run_id") != expected_id:
+            raise ValueError("selected history wrapper run ID changed")
+        issues = validate_run_report_binding(record, speed, result_path)
+        if issues:
+            raise ValueError("history wrapper/result binding failed: " + "; ".join(issues))
+
     def refresh_quality_sources(self) -> None:
         """List recent completed endpoint pilot reports without walking outside run folders."""
         previous = self.quality_source_combo.currentData()
@@ -903,7 +985,13 @@ class BenchmarksPage(QWidget):
                     continue
                 if result_path.stat().st_size > MAX_QUALITY_SPEED_RESULT_BYTES:
                     continue
+                source = self._load_verified_speed_source(result_path, record.get("cli_run_id"))
+                issues = validate_run_report_binding(record, source["speed"], result_path)
+                if issues:
+                    continue
             except OSError:
+                continue
+            except (UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError):
                 continue
             model_id = record.get("model_id") or "model identity unavailable"
             service = record.get("service") or "local endpoint"
@@ -911,6 +999,7 @@ class BenchmarksPage(QWidget):
                 "path": str(result_path),
                 "speed_run_id": record.get("cli_run_id"),
                 "folder_id": record.get("run_id", folder.name),
+                "record_path": str(record_path),
                 "service": service,
                 "model_id": model_id,
                 "label": f"{service} · {model_id} · {folder.name}",
@@ -933,8 +1022,6 @@ class BenchmarksPage(QWidget):
 
     def _load_verified_speed_source(self, result_path: Path, expected_run_id: str | None = None) -> dict:
         speed, raw = _read_bounded_json(result_path, MAX_QUALITY_SPEED_RESULT_BYTES, "mc-speed result")
-        if speed.get("result_schema") != {"name": "model_cleaver.speed_result", "version": 1} or speed.get("schema_version") != 1:
-            raise ValueError("source is not mc-speed result schema 1")
         if speed.get("status") != "completed" or speed.get("execution", {}).get("mode") != "endpoint":
             raise ValueError("source must be a completed endpoint capture")
         try:
@@ -950,8 +1037,6 @@ class BenchmarksPage(QWidget):
         model_id = selection.get("runtime_model_id") if isinstance(selection, dict) else None
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("source endpoint model ID is unavailable")
-        if not isinstance(speed.get("runtime"), dict):
-            raise ValueError("source runtime identity is unavailable")
         manifest_info = speed.get("manifest", {})
         manifest_path = Path(str(manifest_info.get("path", ""))).expanduser().resolve(strict=False)
         if not manifest_path.is_file() or manifest_path.stat().st_size > MAX_QUALITY_MANIFEST_BYTES:
@@ -962,28 +1047,74 @@ class BenchmarksPage(QWidget):
             raise ValueError("pilot manifest hash does not match the speed report")
         if manifest_info.get("manifest_id") != manifest.get("manifest_id"):
             raise ValueError("pilot manifest ID does not match the speed report")
-        if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1 or not isinstance(manifest.get("items"), list) or len(manifest["items"]) != 10:
-            raise ValueError("source manifest is not the supported ten-item pilot")
-        if any(not isinstance(item, dict) for item in manifest["items"]):
-            raise ValueError("source pilot manifest contains a malformed item")
-        manifest_ids = [item.get("id") for item in manifest["items"]]
-        if len(manifest_ids) != 10 or len(set(manifest_ids)) != 10:
-            raise ValueError("source pilot manifest item IDs are invalid")
-        capture = speed.get("response_capture", {})
-        records = capture.get("records", []) if isinstance(capture, dict) else []
-        record_map = {item.get("item_id") or item.get("id"): item for item in records if isinstance(item, dict)}
-        if len(record_map) != 10 or set(record_map) != set(manifest_ids):
-            raise ValueError("source report does not contain exactly the manifest's ten response records")
-        if any(record.get("status") != "completed" or not isinstance(record.get("response_text"), str) for record in record_map.values()):
+        manifest_items = _validate_manifest(manifest)
+        _selection, _runtime, source_config_validation = _validate_speed_identity(speed, manifest, manifest_hash)
+        record_map = _response_records(speed, manifest_items)
+        if len(record_map) != len(manifest_items) or any(
+            record.get("status") != "completed"
+            or record.get("outcome") != "completed"
+            or not isinstance(record.get("response_text"), str)
+            or not record["response_text"].strip()
+            for record in record_map.values()
+        ):
             raise ValueError("source report has incomplete responses; only completed pilots can be scored here")
         return {
             "path": str(result_path.resolve()),
             "sha256": hashlib.sha256(raw).hexdigest(),
             "speed": speed,
             "manifest": manifest,
+            "response_records": record_map,
             "manifest_path": str(manifest_path),
             "manifest_sha256": manifest_hash,
+            "source_config_validation": source_config_validation,
         }
+
+    def _revalidate_quality_preview(self, selected: dict, preview: dict) -> dict:
+        """Require the selected row and on-disk report to still match its preview."""
+        preview_speed = preview.get("speed")
+        preview_selector = preview.get("source")
+        if not isinstance(preview_speed, dict) or not isinstance(preview_selector, dict):
+            raise ValueError("no verified source preview is available")
+        expected_run_id = preview_speed.get("run_id")
+        expected_selection = preview_speed.get("selection")
+        expected_runtime = preview_speed.get("runtime")
+        if not isinstance(expected_run_id, str) or not expected_run_id:
+            raise ValueError("the previewed Speed report has no exact run ID")
+        try:
+            selected_path = Path(str(selected.get("path", ""))).expanduser().resolve(strict=False)
+            preview_path = Path(str(preview.get("path", ""))).expanduser().resolve(strict=False)
+            preview_selector_path = Path(str(preview_selector.get("path", ""))).expanduser().resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"the selected source path cannot be resolved: {exc}") from exc
+        if selected_path != preview_path or selected_path != preview_selector_path:
+            raise ValueError("the selected Speed report path differs from the preview")
+        selected_run_id = selected.get("speed_run_id")
+        if selected_run_id and selected_run_id != expected_run_id:
+            raise ValueError("the selected history row has a different Speed run ID")
+        expected_model_id = expected_selection.get("runtime_model_id") if isinstance(expected_selection, dict) else None
+        if selected.get("model_id") and selected.get("model_id") != expected_model_id:
+            raise ValueError("the selected history row has a different exact model ID")
+
+        source = self._load_verified_speed_source(selected_path, expected_run_id)
+        self._validate_speed_source_wrapper(selected, source["speed"], selected_path)
+        speed = source["speed"]
+        if source["path"] != str(preview_path):
+            raise ValueError("the Speed report resolved to a different path")
+        if source["sha256"] != preview.get("sha256"):
+            raise ValueError("the source Speed report changed after preview")
+        if speed.get("run_id") != expected_run_id:
+            raise ValueError("the source Speed report run ID changed after preview")
+        if speed.get("selection") != expected_selection or speed.get("runtime") != expected_runtime:
+            raise ValueError("the source model/runtime identity changed after preview")
+        if source.get("manifest_path") != preview.get("manifest_path") or source.get("manifest_sha256") != preview.get("manifest_sha256"):
+            raise ValueError("the source pilot manifest changed after preview")
+        return source
+
+    def _invalidate_quality_preview(self, message: str) -> None:
+        self._quality_source_data = None
+        self.run_quality_score_button.setEnabled(False)
+        self.quality_source_label.setText(f"{message} Refresh the source list and reselect a verified report before scoring.")
+        self.quality_result_label.setText("Scoring was not started because the previewed source changed.")
 
     def _show_quality_source(self, index: int = -1) -> None:
         data = self.quality_source_combo.itemData(index) if index >= 0 else self.quality_source_combo.currentData()
@@ -994,6 +1125,7 @@ class BenchmarksPage(QWidget):
             return
         try:
             verified = self._load_verified_speed_source(Path(data["path"]), data.get("speed_run_id"))
+            self._validate_speed_source_wrapper(data, verified["speed"], Path(data["path"]))
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
             self._quality_source_data = None
             self.run_quality_score_button.setEnabled(False)
@@ -1016,11 +1148,16 @@ class BenchmarksPage(QWidget):
 
     def score_saved_speed_responses(self) -> None:
         data = self.quality_source_combo.currentData()
-        if not isinstance(data, dict):
+        preview = self._quality_source_data
+        if not isinstance(data, dict) or not isinstance(preview, dict):
             self.quality_result_label.setText("Select a verified completed endpoint pilot first.")
             return
         try:
-            source = self._load_verified_speed_source(Path(data["path"]), data.get("speed_run_id"))
+            source = self._revalidate_quality_preview(data, preview)
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
+            self._invalidate_quality_preview(f"Previewed source Speed evidence changed: {exc}")
+            return
+        try:
             label = self.quality_run_label.text().strip() or "saved-pilot"
             run_dir = self._run_directory("quality", label)
             self._latest_run_dir = run_dir
@@ -1059,6 +1196,34 @@ class BenchmarksPage(QWidget):
             "source_manifest_id": speed["manifest"].get("manifest_id"),
             "source_manifest_sha256": source["manifest_sha256"],
         }
+        try:
+            current_selection = self.quality_source_combo.currentData()
+            if not isinstance(current_selection, dict):
+                raise ValueError("the selected source row is no longer available")
+            source = self._revalidate_quality_preview(current_selection, preview)
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
+            try:
+                self._quality_config_path.unlink(missing_ok=True)
+                run_dir.rmdir()
+            except OSError:
+                pass
+            self._latest_run_dir = None if self._latest_run_dir == run_dir else self._latest_run_dir
+            self._latest_quality_run_dir = None if self._latest_quality_run_dir == run_dir else self._latest_quality_run_dir
+            self._quality_config_path = None
+            self._quality_result_path = None
+            self._invalidate_quality_preview(f"Previewed source Speed evidence changed: {exc}")
+            return
+        speed = source["speed"]
+        details.update({
+            "source_speed_result_path": source["path"],
+            "source_speed_result_sha256": source["sha256"],
+            "source_speed_run_id": speed["run_id"],
+            "source_selection": speed["selection"],
+            "source_runtime": speed.get("runtime", {}),
+            "source_manifest_path": source["manifest_path"],
+            "source_manifest_id": speed["manifest"].get("manifest_id"),
+            "source_manifest_sha256": source["manifest_sha256"],
+        })
         if not self._begin_process(sys.executable, arguments, "mc-quality-score", label, run_dir=run_dir):
             return
         self._record.update(details)
@@ -1103,6 +1268,21 @@ class BenchmarksPage(QWidget):
         if source["manifest_sha256"] != self._record.get("source_manifest_sha256"):
             raise ValueError("source manifest changed while quality scoring was running")
         speed = source["speed"]
+        config, config_bytes = _read_bounded_json(self._quality_config_path, 256 * 1024, "mc-quality config")
+        config_hash = hashlib.sha256(config_bytes).hexdigest()
+        _validate_quality_result(
+            result,
+            source["manifest"]["items"],
+            source["manifest_sha256"],
+            speed,
+            source["sha256"],
+            source["response_records"],
+            str(self._quality_config_path),
+            config_hash,
+            str(self._quality_result_path),
+            source["source_config_validation"],
+            source["manifest_path"],
+        )
         if speed.get("selection") != self._record.get("source_selection") or speed.get("runtime") != self._record.get("source_runtime"):
             raise ValueError("source speed model/runtime identity changed since this quality run was configured")
         if speed_ref.get("run_id") != speed.get("run_id") or speed_ref.get("path_hash") != source["sha256"]:
@@ -1142,6 +1322,9 @@ class BenchmarksPage(QWidget):
             raise ValueError("quality report status conflicts with its manual-review and missing-item counts")
         if result["status"] == "partial_missing_responses" and not (counts.get("not_captured") or counts.get("unscorable")):
             raise ValueError("quality report claims missing responses but all items are accounted for")
+        binding_issues = validate_run_report_binding(self._record, result, self._quality_result_path)
+        if binding_issues:
+            raise ValueError("run/report binding failed: " + "; ".join(binding_issues))
         return result
 
     def _show_quality_result(self, result: dict) -> str:

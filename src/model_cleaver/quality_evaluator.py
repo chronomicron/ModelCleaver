@@ -28,6 +28,8 @@ from urllib.request import Request, urlopen
 import uuid
 from typing import Any
 
+from model_cleaver.output_safety import validate_output_destinations
+
 
 CONFIG_SCHEMA_VERSION = 1
 RESULT_SCHEMA_VERSION = 1
@@ -146,9 +148,14 @@ def _exact_bullet_list(answer: str, expected: Any) -> list[dict[str, Any]]:
 
 
 def _score(item: dict[str, Any], answer: str) -> dict[str, Any]:
-    scoring = item["scoring"]
+    scoring = item.get("scoring")
+    if not isinstance(scoring, dict):
+        return {"status": "unscorable", "score": None, "reason": "Manifest scorer definition is missing or malformed.", "automated_score": None}
     mode = scoring.get("mode")
     if mode == "manual_review":
+        reason = _manual_rubric_issue(scoring)
+        if reason:
+            return {"status": "unscorable", "score": None, "reason": reason, "automated_score": None}
         return {
             "status": "pending_manual_review",
             "score": None,
@@ -165,7 +172,10 @@ def _score(item: dict[str, Any], answer: str) -> dict[str, Any]:
         "exact_bullet_list": _exact_bullet_list,
     }
     if mode != "deterministic" or checker not in functions:
-        return {"status": "unsupported_scorer", "score": None, "checker": checker, "automated_score": None}
+        return {"status": "unscorable", "score": None, "checker": checker, "reason": "Unsupported scorer definition; no automated score was produced.", "automated_score": None}
+    reason = _deterministic_scorer_issue(scoring)
+    if reason:
+        return {"status": "unscorable", "score": None, "checker": checker, "reason": reason, "automated_score": None}
     checks = functions[checker](answer, expected)
     passed = all(check.get("passed") for check in checks)
     return {
@@ -178,20 +188,191 @@ def _score(item: dict[str, Any], answer: str) -> dict[str, Any]:
     }
 
 
-def _response_records(speed: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _manual_rubric_issue(scoring: dict[str, Any]) -> str | None:
+    scale = scoring.get("scale")
+    criteria = scoring.get("criteria")
+    critical = scoring.get("critical_errors", [])
+    if not isinstance(scale, dict) or type(scale.get("min")) is not int or type(scale.get("max")) is not int or scale["min"] >= scale["max"]:
+        return "Manual-review rubric has an invalid score scale."
+    if not isinstance(criteria, list) or not criteria or any(not isinstance(value, str) or not value.strip() for value in criteria):
+        return "Manual-review rubric has missing or malformed criteria."
+    if not isinstance(critical, list) or any(not isinstance(value, str) for value in critical):
+        return "Manual-review rubric has malformed critical-error guidance."
+    return None
+
+
+def _deterministic_scorer_issue(scoring: dict[str, Any]) -> str | None:
+    expected = scoring.get("expected")
+    types = {
+        "exact_integer": lambda value: type(value) is int,
+        "exact_text": lambda value: isinstance(value, str),
+        "exact_choice": lambda value: isinstance(value, str),
+        "json_exact_object": lambda value: isinstance(value, dict),
+        "exact_bullet_list": lambda value: isinstance(value, list) and all(isinstance(item, str) for item in value),
+    }
+    checker = scoring.get("checker")
+    if checker not in types:
+        return "Unsupported scorer definition; no automated score was produced."
+    if "expected" not in scoring or not types[checker](expected):
+        return f"Scorer {checker!r} has a missing or malformed expected value."
+    return None
+
+
+def _validate_manifest(manifest: Any) -> list[dict[str, Any]]:
+    if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+        raise ValueError("manifest must be an object with integer schema_version 1")
+    if not isinstance(manifest.get("manifest_id"), str) or not manifest["manifest_id"].strip():
+        raise ValueError("manifest must include a non-empty manifest_id")
+    items = manifest.get("items")
+    if not isinstance(items, list) or len(items) != 10:
+        raise ValueError("pilot manifest must contain exactly 10 item objects")
+    ids: list[str] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"manifest item {index} must be an object")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError(f"manifest item {index} must have a non-empty string ID")
+        if not isinstance(item.get("user_prompt"), str) or not item["user_prompt"].strip():
+            raise ValueError(f"manifest item {item_id!r} must have a non-empty user_prompt")
+        if not isinstance(item.get("scoring"), dict):
+            raise ValueError(f"manifest item {item_id!r} must have a scorer object")
+        if not isinstance(item["scoring"].get("mode"), str):
+            raise ValueError(f"manifest item {item_id!r} scorer mode must be a string")
+        ids.append(item_id)
+    if len(set(ids)) != len(ids):
+        raise ValueError("pilot manifest item IDs must be unique")
+    return items
+
+
+def _validate_speed_identity(
+    speed: Any, manifest: dict[str, Any], manifest_hash: str,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    if not _is_sha256(manifest_hash):
+        raise ValueError("supplied manifest digest is malformed")
+    if not isinstance(speed, dict) or type(speed.get("schema_version")) is not int or speed.get("schema_version") != 1 or speed.get("result_schema") != {"name": "model_cleaver.speed_result", "version": 1}:
+        raise ValueError("speed input must use model_cleaver.speed_result schema version 1")
+    try:
+        uuid.UUID(speed.get("run_id", ""))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("source Speed run ID is missing or invalid") from exc
+    if speed.get("status") not in {"completed", "partial_failed"}:
+        raise ValueError(f"source Speed run status {speed.get('status')!r} is not eligible for saved-answer scoring")
+    execution = speed.get("execution")
+    selection = speed.get("selection")
+    runtime = speed.get("runtime")
+    if not isinstance(execution, dict) or execution.get("mode") != "endpoint":
+        raise ValueError("source must be a Speed endpoint capture")
+    if not isinstance(selection, dict) or not isinstance(selection.get("runtime_model_id"), str) or not selection["runtime_model_id"].strip():
+        raise ValueError("source Speed report lacks an exact runtime model ID")
+    if not isinstance(runtime, dict) or any(not isinstance(runtime.get(field), str) or not runtime[field].strip() for field in ("name", "protocol", "endpoint")):
+        raise ValueError("source Speed report lacks exact runtime identity")
+    for edge in ("identity_start", "identity_end"):
+        identity = runtime.get(edge)
+        if not isinstance(identity, dict) or identity.get("status") != "ready" or identity.get("exact_id_match") is not True or identity.get("expected_model_id") != selection["runtime_model_id"]:
+            raise ValueError(f"source Speed {edge} does not verify the selected exact model ID")
+    if speed.get("status") == "identity_changed":
+        raise ValueError("source Speed run changed model identity; its answers are ineligible for same-model scoring")
+    if speed.get("status") != "partial_failed" and runtime["identity_start"].get("version") and runtime["identity_end"].get("version") and runtime["identity_start"]["version"] != runtime["identity_end"]["version"]:
+        raise ValueError("source Speed runtime version changed during the capture")
+
+    manifest_ref = speed.get("manifest")
+    if not isinstance(manifest_ref, dict):
+        raise ValueError("source Speed report has no manifest identity")
+    if manifest_ref.get("manifest_id") != manifest.get("manifest_id") or type(manifest_ref.get("schema_version")) is not int or manifest_ref.get("schema_version") != manifest["schema_version"]:
+        raise ValueError("source Speed manifest ID/schema does not match the supplied manifest")
+    if manifest_ref.get("sha256") != manifest_hash:
+        raise ValueError("source Speed manifest hash does not match the supplied manifest bytes")
+
+    config = speed.get("config")
+    if not isinstance(config, dict) or not isinstance(config.get("path"), str) or not config["path"].strip() or not _is_sha256(config.get("sha256")):
+        raise ValueError("source Speed config path/digest identity is missing or malformed")
+    config_path = Path(config["path"]).expanduser()
+    config_validation = "unavailable"
+    try:
+        with config_path.open("rb") as stream:
+            raw = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError("source Speed config exceeds the validation limit")
+        if hashlib.sha256(raw).hexdigest() != config["sha256"]:
+            raise ValueError("source Speed config file no longer matches its recorded digest")
+        config_validation = "verified"
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError):
+            config_validation = "file unavailable; report path/digest retained"
+        else:
+            raise ValueError("source Speed config could not be revalidated") from exc
+
+    capture = speed.get("response_capture")
+    if not isinstance(capture, dict) or not isinstance(capture.get("records"), list):
+        raise ValueError("source Speed response_capture.records must be a list")
+    if capture.get("status") != speed.get("status"):
+        raise ValueError("source Speed and response-capture dispositions do not match")
+    warmup = capture.get("warmup")
+    if not isinstance(warmup, dict) or warmup.get("status") != "completed":
+        raise ValueError("source Speed excluded warm-up did not complete; answers are not eligible")
+    return selection, runtime, config_validation
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+def _response_records(speed: dict[str, Any], manifest_items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     section = speed.get("response_capture")
-    records = section.get("records", []) if isinstance(section, dict) else []
-    result = {}
-    for record in records:
+    records = section["records"]
+    expected = {item["id"]: item for item in manifest_items}
+    result: dict[str, dict[str, Any]] = {}
+    observed_order: list[str] = []
+    allowed_statuses = {"completed", "failed", "interrupted", "not_run"}
+    allowed_outcomes = {"completed", "capped", "failed", "interrupted", "not_run"}
+    for index, record in enumerate(records):
         if not isinstance(record, dict):
-            continue
-        item_id = record.get("item_id") or record.get("id")
+            raise ValueError(f"source Speed response record {index} must be an object")
+        item_id = record.get("item_id")
+        alias_id = record.get("id")
+        if item_id is None:
+            item_id = alias_id
+        elif alias_id is not None and alias_id != item_id:
+            raise ValueError(f"source Speed response record {index} has conflicting item_id/id values")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError(f"source Speed response record {index} has no valid item ID")
+        if item_id not in expected:
+            raise ValueError(f"source Speed response contains unknown item ID {item_id!r}")
+        if item_id in result:
+            raise ValueError(f"source Speed response contains duplicate item ID {item_id!r}")
+        observed_order.append(item_id)
+        if not isinstance(record.get("prompt"), str) or record["prompt"] != expected[item_id]["user_prompt"]:
+            raise ValueError(f"source Speed prompt for {item_id!r} does not match the manifest")
+        status = record.get("status")
+        if not isinstance(status, str) or status not in allowed_statuses:
+            raise ValueError(f"source Speed response {item_id!r} has an unsupported status")
+        outcome = record.get("outcome", status)
+        if not isinstance(outcome, str) or outcome not in allowed_outcomes:
+            raise ValueError(f"source Speed response {item_id!r} has an unsupported outcome")
         response = record.get("response")
         answer = record.get("response_text")
         if answer is None and isinstance(response, dict):
             answer = response.get("text")
-        if isinstance(item_id, str):
-            result[item_id] = {**record, "response_text": answer}
+        elif isinstance(response, dict) and "text" in response and answer != response.get("text"):
+            raise ValueError(f"source Speed response text aliases disagree for {item_id!r}")
+        if answer is not None and not isinstance(answer, str):
+            raise ValueError(f"source Speed response text for {item_id!r} must be a string")
+        recorded_hash = record.get("response_sha256")
+        if status == "completed" and outcome == "completed" and recorded_hash is None:
+            raise ValueError(f"source Speed response hash is required for completed answer {item_id!r}")
+        if recorded_hash is not None:
+            if not _is_sha256(recorded_hash) or not isinstance(answer, str) or hashlib.sha256(answer.encode("utf-8")).hexdigest() != recorded_hash.lower():
+                raise ValueError(f"source Speed response hash does not match answer {item_id!r}")
+        if status == "completed" and outcome not in {"completed", "capped"}:
+            raise ValueError(f"source Speed response {item_id!r} has inconsistent status/outcome")
+        if status != "completed" and outcome == "completed":
+            raise ValueError(f"source Speed response {item_id!r} has inconsistent status/outcome")
+        result[item_id] = {**record, "response_text": answer, "outcome": outcome}
+    positions_by_id = {item["id"]: index for index, item in enumerate(manifest_items)}
+    positions = [positions_by_id[item_id] for item_id in observed_order]
+    if positions != sorted(positions):
+        raise ValueError("source Speed response records are not in manifest order")
     return result
 
 
@@ -210,17 +391,27 @@ def _write_atomic(path: Path, value: dict[str, Any]) -> None:
 
 def evaluate_saved_responses(
     manifest: dict[str, Any], manifest_hash: str, speed: dict[str, Any], speed_hash: str,
-    config_path: str, config_hash: str, output_path: str,
+    config_path: str, config_hash: str, output_path: str, manifest_path: str | None = None,
 ) -> dict[str, Any]:
-    response_map = _response_records(speed)
+    if not _is_sha256(manifest_hash) or not _is_sha256(speed_hash) or not _is_sha256(config_hash):
+        raise ValueError("manifest, source Speed, and scorer config digests must be SHA-256 hex values")
+    if not isinstance(config_path, str) or not config_path or not isinstance(output_path, str) or not output_path:
+        raise ValueError("scorer config and output paths must be non-empty strings")
+    manifest_items = _validate_manifest(manifest)
+    selection, runtime, source_config_validation = _validate_speed_identity(speed, manifest, manifest_hash)
+    response_map = _response_records(speed, manifest_items)
     scored_items = []
-    for item in manifest["items"]:
+    for item in manifest_items:
         record = response_map.get(item["id"])
         response_text = record.get("response_text") if record else None
         if record is None:
             score = {"status": "not_captured", "score": None, "reason": "No saved response for this manifest item.", "automated_score": None}
-        elif not isinstance(response_text, str) or record.get("status") in {"failed", "not_run", "unrun"}:
-            score = {"status": "unscorable", "score": None, "reason": "The saved speed result has no completed response text.", "automated_score": None}
+        elif record.get("status") != "completed":
+            score = {"status": "unscorable", "score": None, "reason": f"The saved response was {record.get('status')!r} and was not complete.", "automated_score": None}
+        elif record.get("outcome") == "capped":
+            score = {"status": "unscorable", "score": None, "reason": "The saved response was capped by its generation limit.", "automated_score": None}
+        elif not isinstance(response_text, str) or not response_text.strip():
+            score = {"status": "unscorable", "score": None, "reason": "The saved speed result has no non-empty completed response text.", "automated_score": None}
         else:
             score = _score(item, response_text)
         scored_items.append({
@@ -256,15 +447,19 @@ def evaluate_saved_responses(
         status = "needs_manual_review"
     else:
         status = "completed"
-    return {
+    result = {
         "schema_version": RESULT_SCHEMA_VERSION,
         "result_schema": {"name": "model_cleaver.quality_result", "version": RESULT_SCHEMA_VERSION},
         "run_id": str(uuid.uuid4()),
         "status": status,
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         "evaluator": {"name": "model_cleaver.quality_evaluator", **_evaluator_version()},
-        "manifest": {"manifest_id": manifest.get("manifest_id"), "schema_version": manifest.get("schema_version"), "sha256": manifest_hash},
-        "speed_result": {"run_id": speed.get("run_id"), "path_hash": speed_hash, "result_schema": speed.get("result_schema"), "selection": speed.get("selection"), "runtime": speed.get("runtime")},
+        "manifest": {"manifest_id": manifest.get("manifest_id"), "schema_version": manifest.get("schema_version"), "path": manifest_path, "sha256": manifest_hash},
+        "speed_result": {
+            "run_id": speed.get("run_id"), "path_hash": speed_hash, "result_schema": speed.get("result_schema"),
+            "selection": selection, "runtime": runtime,
+            "config": {"path": speed["config"]["path"], "sha256": speed["config"]["sha256"], "file_validation": source_config_validation},
+        },
         "config": {"schema_version": CONFIG_SCHEMA_VERSION, "path": config_path, "sha256": config_hash},
         "counts": counts,
         "family_summary": family_summary,
@@ -276,6 +471,106 @@ def evaluate_saved_responses(
             "An absent response is not scored as an incorrect answer.",
         ],
     }
+    _validate_quality_result(result, manifest_items, manifest_hash, speed, speed_hash, response_map, config_path, config_hash, output_path, source_config_validation, manifest_path)
+    return result
+
+
+def _validate_quality_result(
+    result: Any, manifest_items: list[dict[str, Any]], manifest_hash: str, speed: dict[str, Any], speed_hash: str,
+    response_map: dict[str, dict[str, Any]], config_path: str, config_hash: str, output_path: str, source_config_validation: str,
+    manifest_path: str | None = None,
+) -> None:
+    """Reject malformed scorer output before any aggregate is reported or saved."""
+    if not isinstance(result, dict) or type(result.get("schema_version")) is not int or result.get("schema_version") != RESULT_SCHEMA_VERSION or result.get("result_schema") != {"name": "model_cleaver.quality_result", "version": RESULT_SCHEMA_VERSION}:
+        raise ValueError("scorer produced an unsupported result schema")
+    try:
+        uuid.UUID(result.get("run_id", ""))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("scorer result run ID is missing or invalid") from exc
+    manifest_ref = result.get("manifest")
+    if not isinstance(manifest_ref, dict) or manifest_ref.get("manifest_id") != speed["manifest"]["manifest_id"] or manifest_ref.get("schema_version") != speed["manifest"]["schema_version"] or manifest_ref.get("sha256") != manifest_hash or (manifest_path is not None and manifest_ref.get("path") != manifest_path):
+        raise ValueError("scorer result manifest identity does not match the source")
+    speed_ref = result.get("speed_result")
+    if not isinstance(speed_ref, dict) or speed_ref.get("run_id") != speed.get("run_id") or speed_ref.get("path_hash") != speed_hash or speed_ref.get("result_schema") != speed.get("result_schema") or speed_ref.get("selection") != speed.get("selection") or speed_ref.get("runtime") != speed.get("runtime"):
+        raise ValueError("scorer result source Speed identity/hash does not match the selected run")
+    if speed_ref.get("config") != {"path": speed["config"]["path"], "sha256": speed["config"]["sha256"], "file_validation": source_config_validation}:
+        raise ValueError("scorer result source Speed config identity is missing or mismatched")
+    if result.get("config") != {"schema_version": CONFIG_SCHEMA_VERSION, "path": config_path, "sha256": config_hash}:
+        raise ValueError("scorer result config identity is missing or mismatched")
+    execution = result.get("execution")
+    if not isinstance(execution, dict) or execution.get("result_path") != output_path or execution.get("model_requests_made") != 0 or execution.get("response_source") != "saved speed_result.response_capture":
+        raise ValueError("scorer result execution provenance is invalid")
+
+    expected_ids = [item["id"] for item in manifest_items]
+    output_items = result.get("items")
+    if not isinstance(output_items, list) or any(not isinstance(item, dict) for item in output_items):
+        raise ValueError("scorer result items must be an object list")
+    output_ids = [item.get("id") for item in output_items]
+    if output_ids != expected_ids or len(set(output_ids)) != len(expected_ids):
+        raise ValueError("scorer result item IDs/order do not exactly match the manifest")
+    bucket_names = ("scored", "passed", "failed", "pending_manual_review", "not_captured", "unscorable")
+    totals = {key: 0 for key in bucket_names}
+    family_summary: dict[str, dict[str, int]] = {}
+    for item, manifest_item in zip(output_items, manifest_items):
+        item_id = manifest_item["id"]
+        record = response_map.get(item_id)
+        expected_text = record.get("response_text") if record else None
+        if item.get("family") != manifest_item.get("family") or item.get("response_text") != expected_text or item.get("speed_record_status") != (record.get("status") if record else None):
+            raise ValueError(f"scorer answer provenance does not match source record {item_id!r}")
+        scoring = item.get("scoring")
+        if not isinstance(scoring, dict):
+            raise ValueError(f"scorer result for {item_id!r} lacks a scoring object")
+        state = scoring.get("status")
+        if not isinstance(state, str) or state not in {"scored", "pending_manual_review", "not_captured", "unscorable"}:
+            raise ValueError(f"scorer result for {item_id!r} has an unknown scoring status")
+        if state == "scored":
+            if not isinstance(record, dict) or record.get("status") != "completed" or record.get("outcome") != "completed" or not isinstance(expected_text, str) or not expected_text.strip():
+                raise ValueError(f"scorer accepted incomplete answer evidence for {item_id!r}")
+            expected_score = _score(manifest_item, expected_text)
+            if scoring != expected_score:
+                raise ValueError(f"scorer output for {item_id!r} does not match its configured scorer")
+            if type(scoring.get("passed")) is not bool or type(scoring.get("score")) not in (int, float) or scoring["score"] != (1.0 if scoring["passed"] else 0.0):
+                raise ValueError(f"scorer output for {item_id!r} has malformed score fields")
+            checks = scoring.get("checks")
+            if scoring.get("checker") != manifest_item["scoring"].get("checker") or not isinstance(checks, list) or not checks or any(not isinstance(check, dict) or not isinstance(check.get("name"), str) or type(check.get("passed")) is not bool for check in checks):
+                raise ValueError(f"scorer output for {item_id!r} has malformed or mismatched checks")
+            if all(check["passed"] for check in checks) != scoring["passed"]:
+                raise ValueError(f"scorer checks for {item_id!r} disagree with its aggregate pass/fail")
+            totals["scored"] += 1
+            totals["passed" if scoring["passed"] else "failed"] += 1
+        elif state == "pending_manual_review":
+            rubric = scoring.get("rubric")
+            rubric_expected = manifest_item["scoring"]
+            if not isinstance(record, dict) or record.get("status") != "completed" or record.get("outcome") != "completed" or not isinstance(expected_text, str) or not expected_text.strip() or manifest_item["scoring"].get("mode") != "manual_review" or scoring.get("score") is not None or not isinstance(rubric, dict) or rubric.get("scale") != rubric_expected.get("scale") or rubric.get("criteria") != rubric_expected.get("criteria") or rubric.get("critical_errors") != rubric_expected.get("critical_errors", []):
+                raise ValueError(f"scorer result for {item_id!r} has invalid manual-review disposition")
+            totals[state] += 1
+        elif state == "not_captured":
+            if record is not None or scoring.get("score") is not None or not isinstance(scoring.get("reason"), str) or not scoring["reason"].strip():
+                raise ValueError(f"scorer marked captured evidence {item_id!r} as not captured")
+            totals[state] += 1
+        else:
+            if record is None or scoring.get("score") is not None or not isinstance(scoring.get("reason"), str) or not scoring["reason"].strip():
+                raise ValueError(f"scorer marked item {item_id!r} unscorable without a clear unresolved reason")
+            totals[state] += 1
+        family = manifest_item.get("family") or "unspecified"
+        group = family_summary.setdefault(family, {"scheduled": 0, **{key: 0 for key in totals}})
+        group["scheduled"] += 1
+        if state == "scored":
+            group["scored"] += 1
+            group["passed" if scoring["passed"] else "failed"] += 1
+        else:
+            group[state] += 1
+
+    totals["scheduled"] = len(manifest_items)
+    counts = result.get("counts")
+    count_keys = ("scheduled", *bucket_names)
+    if not isinstance(counts, dict) or any(type(counts.get(key)) is not int or counts[key] != totals[key] for key in count_keys):
+        raise ValueError("scorer aggregate counts do not match per-item outcomes")
+    if result.get("family_summary") != family_summary:
+        raise ValueError("scorer family aggregates do not match per-item outcomes")
+    expected_status = "partial_missing_responses" if totals["not_captured"] or totals["unscorable"] else "needs_manual_review" if totals["pending_manual_review"] else "completed"
+    if result.get("status") != expected_status:
+        raise ValueError("scorer result status does not match per-item dispositions")
 
 
 def _summary(result: dict[str, Any]) -> str:
@@ -450,6 +745,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         if config["mode"] == "smoke":
             try:
+                validate_output_destinations(
+                    [("result/checkpoint JSON", output_path)],
+                    [
+                        ("config", config_path),
+                        ("packaged smoke manifest", Path(__file__).parent / "data" / "inkling_smoke_v1.json"),
+                    ],
+                )
+            except ValueError as exc:
+                print(f"mc-quality: unsafe output path: {exc}", file=sys.stderr)
+                return 2
+            try:
                 result, exit_code = _run_smoke(config, config_bytes, config_path, output_path)
             except OSError as exc:
                 print(f"mc-quality: result/checkpoint write failed: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -469,21 +775,40 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         manifest, manifest_bytes, manifest_path = _read_json(Path(config["manifest_path"]), MAX_INPUT_BYTES, "manifest")
         speed, speed_bytes, speed_path = _read_json(Path(config["speed_result_path"]), MAX_INPUT_BYTES, "speed result")
-        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or not isinstance(manifest.get("items"), list):
-            raise ValueError("manifest must use schema_version 1 and include items")
-        if not isinstance(speed, dict) or speed.get("result_schema") != {"name": "model_cleaver.speed_result", "version": 1}:
-            raise ValueError("speed input must be model_cleaver.speed_result schema 1")
-        if speed.get("manifest", {}).get("sha256") != hashlib.sha256(manifest_bytes).hexdigest():
-            raise ValueError("speed result manifest hash does not match the supplied manifest")
-        if len(manifest["items"]) != 10 or len({item.get("id") for item in manifest["items"] if isinstance(item, dict)}) != 10:
-            raise ValueError("pilot manifest must contain 10 unique items")
+        _validate_manifest(manifest)
+        manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+        _validate_speed_identity(speed, manifest, manifest_hash)
+        _response_records(speed, manifest["items"])
+        selected_artifact = speed.get("selection", {})
+        selected_artifact = selected_artifact if isinstance(selected_artifact, dict) else {}
+        artifact_path = next((selected_artifact.get(key) for key in (
+            "requested_artifact_path", "artifact_path", "path", "model_path",
+        ) if isinstance(selected_artifact.get(key), str) and selected_artifact.get(key)), None)
+        inputs: list[tuple[str, str | Path | None]] = [
+            ("config", config_path),
+            ("pilot manifest", manifest_path),
+            ("source speed result JSON", speed_path),
+        ]
+        if artifact_path:
+            inputs.append(("selected model artifact", artifact_path))
+        validate_output_destinations([("result JSON", output_path)], inputs)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
-        print(f"mc-quality: invalid input: {type(exc).__name__}: {exc}", file=sys.stderr)
+        unsafe_output = isinstance(exc, ValueError) and (
+            str(exc).startswith("unsafe output path") or str(exc).startswith("cannot safely resolve ")
+        )
+        if unsafe_output:
+            print(f"mc-quality: unsafe output path: {exc}", file=sys.stderr)
+        else:
+            print(f"mc-quality: invalid input: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
-    result = evaluate_saved_responses(
-        manifest, hashlib.sha256(manifest_bytes).hexdigest(), speed, hashlib.sha256(speed_bytes).hexdigest(),
-        str(config_path), hashlib.sha256(config_bytes).hexdigest(), str(output_path),
-    )
+    try:
+        result = evaluate_saved_responses(
+            manifest, hashlib.sha256(manifest_bytes).hexdigest(), speed, hashlib.sha256(speed_bytes).hexdigest(),
+            str(config_path), hashlib.sha256(config_bytes).hexdigest(), str(output_path), str(manifest_path),
+        )
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        print(f"mc-quality: saved-answer evidence rejected: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     try:
         _write_atomic(output_path, result)
     except OSError as exc:

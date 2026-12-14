@@ -1049,6 +1049,8 @@ class ServicesPage(QWidget):
                 "service_id": spec["id"],
                 "service": spec["name"],
                 "url": chat_url,
+                "models_endpoint": models_url,
+                "protocol": "ollama-chat" if spec["id"] == "ollama" else "openai-chat-completions",
                 "model_id": model_ids[0] if len(model_ids) == 1 else "",
                 "model_ids": ", ".join(model_ids),
                 "models": model_ids,

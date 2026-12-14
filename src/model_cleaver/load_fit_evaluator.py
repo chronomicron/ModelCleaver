@@ -28,6 +28,8 @@ import time
 from typing import Any
 import uuid
 
+from model_cleaver.output_safety import validate_output_destinations
+
 
 SCHEMA_VERSION = 3
 CONFIG_SCHEMA_VERSION = 1
@@ -929,6 +931,17 @@ def main(argv: list[str] | None = None) -> int:
         result_path = _relative_to(config_base, config["output_path"])
     else:
         result_path = Path.cwd() / f"mc-fit-result-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.json"
+    input_paths = [("config", args.config if config is not None else None)]
+    if snapshot_path_record and snapshot_path_record != "stdin":
+        input_paths.append(("replay snapshot", snapshot_path_record))
+    selected_artifact = selection.get("path") or selection.get("model_path")
+    if selected_artifact:
+        input_paths.append(("selected model artifact", selected_artifact))
+    try:
+        validate_output_destinations([("result JSON", result_path)], input_paths)
+    except ValueError as exc:
+        print(f"mc-fit: unsafe output path: {exc}", file=sys.stderr)
+        return 2
     execution = {
         "config_schema_version": CONFIG_SCHEMA_VERSION if config is not None else None,
         "config_source": config_source,

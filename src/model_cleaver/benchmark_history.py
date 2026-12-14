@@ -10,6 +10,7 @@ Benchmarks page; report schemas remain owned by their standalone evaluators.
 from __future__ import annotations
 
 import heapq
+import hashlib
 import json
 from pathlib import Path
 from statistics import fmean
@@ -19,11 +20,9 @@ from typing import Any
 MAX_RUN_DIRECTORIES = 100
 MAX_RUN_RECORD_BYTES = 256 * 1024
 MAX_REPORT_BYTES = 8 * 1024 * 1024
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_REPORT_BYTES = 32 * 1024 * 1024
-_REPORT_FILENAMES = (
-    "load-fit-result.json", "fit-result.json", "speed-result.json",
-    "quality-result.json", "quality-results.json",
-)
+_LEGACY_KINDS_WITH_CONVENTIONAL_RESULTS = {"fixed-tasks"}
 
 
 def _read_object(path: Path, limit: int) -> dict[str, Any] | None:
@@ -47,11 +46,13 @@ def _nonempty(*values: Any) -> str | None:
 
 
 def _result_path(folder: Path, run: dict[str, Any], byte_limit: int) -> Path | None:
-    candidates = [
-        run.get("result_path"), run.get("quality_result_path"), run.get("fit_result_path"),
-        run.get("output_path"),
-    ]
-    candidates.extend(folder / name for name in _REPORT_FILENAMES)
+    declared = _primary_result_path(run)
+    candidates = [declared] if declared is not None else []
+    # Current wrappers declare the exact output path. Falling back to a
+    # conventional filename can bind a stale report from another attempt.
+    # Only pre-schema records use the legacy filename lookup.
+    if declared is None and "schema_version" not in run and run.get("kind") in _LEGACY_KINDS_WITH_CONVENTIONAL_RESULTS:
+        candidates.append(folder / "quality-results.json")
     for value in candidates:
         if not isinstance(value, (str, Path)) or not str(value):
             continue
@@ -68,6 +69,198 @@ def _result_path(folder: Path, run: dict[str, Any], byte_limit: int) -> Path | N
             continue
         return candidate
     return None
+
+
+def _declared_result_paths(run: dict[str, Any]) -> list[Any]:
+    return [
+        run.get("result_path"), run.get("quality_result_path"), run.get("fit_result_path"),
+        run.get("output_path"),
+    ]
+
+
+def _primary_result_path(run: dict[str, Any]) -> Any:
+    fields = {
+        "mc-speed": ("result_path", "output_path"),
+        "mc-quality-score": ("quality_result_path", "result_path", "output_path"),
+        "mc-fit": ("fit_result_path", "result_path", "output_path"),
+        "fixed-tasks": ("output_path", "result_path"),
+    }.get(run.get("kind"), ("result_path", "quality_result_path", "fit_result_path", "output_path"))
+    return next((run.get(field) for field in fields if isinstance(run.get(field), (str, Path)) and str(run.get(field)).strip()), None)
+
+
+def _resolved(value: Any, folder: Path | None = None) -> Path | None:
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        return None
+    try:
+        path = Path(value).expanduser()
+        if not path.is_absolute() and folder is not None:
+            path = folder / path
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def validate_run_report_binding(
+    run: dict[str, Any], report: dict[str, Any], result_path: str | Path,
+) -> list[str]:
+    """Return binding problems between a GUI run wrapper and its evaluator report.
+
+    This Qt-free validator is shared by history, GUI completion, and saved
+    report selection. It checks only identities the wrapper actually recorded;
+    unavailable legacy evidence remains unavailable rather than guessed.
+    """
+    issues: list[str] = []
+    folder = _resolved(run.get("record_path"))
+    folder = folder.parent if folder else None
+    actual_result = _resolved(result_path, folder)
+    declarations = [path for path in (_resolved(item, folder) for item in _declared_result_paths(run)) if path]
+    if len(set(declarations)) > 1:
+        issues.append("run wrapper contains conflicting declared result paths")
+    if declarations and actual_result not in declarations:
+        issues.append("result path differs from the path declared by the run wrapper")
+    elif type(run.get("schema_version")) is int and not declarations:
+        issues.append("current-format run wrapper has no declared result path")
+
+    execution = _dict(report.get("execution"))
+    reported_result = _resolved(execution.get("result_path"), folder)
+    if actual_result is None or reported_result != actual_result:
+        issues.append("report execution path does not identify this result file")
+
+    config = _dict(report.get("config"))
+    expected_label = _nonempty(run.get("run_label"))
+    reported_label = _nonempty(execution.get("run_label"), config.get("run_label"))
+    if expected_label and reported_label and reported_label != expected_label:
+        issues.append("report run label differs from the wrapper")
+
+    expected_config_path = _resolved(run.get("quality_config_path") or run.get("config_path"), folder)
+    expected_config_hash = _nonempty(run.get("quality_config_sha256"), run.get("config_sha256"))
+    saved_config: dict[str, Any] = {}
+    if expected_config_path and _resolved(config.get("path"), folder) != expected_config_path:
+        issues.append("report config path differs from the wrapper")
+    if expected_config_hash and config.get("sha256") != expected_config_hash:
+        issues.append("report config digest differs from the wrapper")
+    if expected_config_path and expected_config_hash:
+        try:
+            if not expected_config_path.is_file() or expected_config_path.stat().st_size > MAX_RUN_RECORD_BYTES:
+                issues.append("declared config is missing or exceeds the validation limit")
+            else:
+                config_bytes = expected_config_path.read_bytes()
+                digest = hashlib.sha256(config_bytes).hexdigest()
+                if digest != expected_config_hash:
+                    issues.append("saved config no longer matches the wrapper digest")
+                try:
+                    decoded = json.loads(config_bytes.decode("utf-8"))
+                    saved_config = decoded if isinstance(decoded, dict) else {}
+                    if not saved_config:
+                        issues.append("saved config is not a JSON object")
+                except (UnicodeError, json.JSONDecodeError):
+                    issues.append("saved config is not readable JSON")
+        except OSError:
+            issues.append("declared config could not be revalidated")
+    if saved_config:
+        configured_label = _nonempty(saved_config.get("run_label"))
+        if expected_label and configured_label and configured_label != expected_label:
+            issues.append("saved config run label differs from the wrapper")
+        if run.get("mode") and saved_config.get("mode") != run.get("mode"):
+            issues.append("saved config mode differs from the run wrapper")
+        configured_output = _resolved(saved_config.get("output_path"), folder)
+        if configured_output and configured_output != actual_result:
+            issues.append("saved config output path differs from the run wrapper")
+
+    report_run_id = _nonempty(report.get("run_id"))
+    expected_run_id = _nonempty(run.get("quality_run_id"), run.get("cli_run_id"))
+    if expected_run_id and report_run_id != expected_run_id:
+        issues.append("report run ID differs from the wrapper")
+    elif type(run.get("schema_version")) is int and run.get("status") in {"completed", "needs_manual_review"} and not expected_run_id:
+        issues.append("completed current-format wrapper has no evaluator run ID")
+    if type(run.get("schema_version")) is int and run.get("status") in {"completed", "needs_manual_review"} and not (expected_config_path and expected_config_hash):
+        issues.append("completed current-format wrapper has no config path and digest")
+
+    kind = run.get("kind")
+    selection = _dict(report.get("selection"))
+    if kind == "mc-speed":
+        configured_selection = _dict(saved_config.get("selection"))
+        configured_runtime = _dict(saved_config.get("runtime"))
+        expected_selection = _dict(run.get("selection"))
+        expected_artifact = _nonempty(expected_selection.get("path"), expected_selection.get("artifact_path"), configured_selection.get("path"), configured_selection.get("artifact_path"))
+        reported_artifact = _nonempty(selection.get("artifact_path"), selection.get("requested_artifact_path"))
+        if expected_artifact and _resolved(expected_artifact) != _resolved(reported_artifact):
+            issues.append("report artifact selection differs from the wrapper/config")
+        expected_model_id = _nonempty(run.get("model_id"))
+        configured_model_id = _nonempty(configured_selection.get("runtime_model_id"))
+        expected_model_id = expected_model_id or configured_model_id
+        if expected_model_id and selection.get("runtime_model_id") != expected_model_id:
+            issues.append("report runtime model ID differs from the wrapper/config")
+        expected_endpoint = _nonempty(run.get("endpoint"), configured_runtime.get("endpoint"))
+        runtime = _dict(report.get("runtime"))
+        expected_mode = _nonempty(run.get("mode"), saved_config.get("mode"))
+        if expected_mode and execution.get("mode") != expected_mode:
+            issues.append("report execution mode differs from the wrapper/config")
+        if expected_endpoint and _nonempty(runtime.get("endpoint"), runtime.get("api_base_url")) != expected_endpoint:
+            issues.append("report endpoint differs from the wrapper/config")
+        expected_protocol = _nonempty(configured_runtime.get("protocol"))
+        if expected_protocol and runtime.get("protocol") != expected_protocol:
+            issues.append("report protocol differs from the saved config")
+    elif kind == "mc-quality-score":
+        speed_ref = _dict(report.get("speed_result"))
+        expected_source_id = _nonempty(run.get("source_speed_run_id"))
+        expected_source_hash = _nonempty(run.get("source_speed_result_sha256"))
+        if expected_source_id and speed_ref.get("run_id") != expected_source_id:
+            issues.append("quality report source run ID differs from the wrapper")
+        if expected_source_hash and speed_ref.get("path_hash") != expected_source_hash:
+            issues.append("quality report source digest differs from the wrapper")
+        if run.get("source_selection") is not None and speed_ref.get("selection") != run.get("source_selection"):
+            issues.append("quality report source model selection differs from the wrapper")
+        if run.get("source_runtime") is not None and speed_ref.get("runtime") != run.get("source_runtime"):
+            issues.append("quality report source runtime differs from the wrapper")
+        expected_manifest_path = _resolved(run.get("source_manifest_path"), folder)
+        expected_manifest_hash = _nonempty(run.get("source_manifest_sha256"))
+        configured_speed_path = _resolved(saved_config.get("speed_result_path"), folder)
+        expected_speed_path = _resolved(run.get("source_speed_result_path"), folder)
+        configured_manifest_path = _resolved(saved_config.get("manifest_path"), folder)
+        if expected_speed_path and configured_speed_path != expected_speed_path:
+            issues.append("quality config Speed-result path differs from the wrapper")
+        if expected_manifest_path and configured_manifest_path != expected_manifest_path:
+            issues.append("quality config manifest path differs from the wrapper")
+        if type(run.get("schema_version")) is int and run.get("status") in {"completed", "needs_manual_review"}:
+            if not expected_speed_path or not expected_manifest_path:
+                issues.append("completed current-format quality wrapper lacks source paths")
+        report_manifest = _dict(report.get("manifest"))
+        if expected_manifest_hash and report_manifest.get("sha256") != expected_manifest_hash:
+            issues.append("quality report manifest digest differs from the wrapper")
+        if expected_manifest_path and expected_manifest_hash:
+            try:
+                if not expected_manifest_path.is_file() or expected_manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+                    issues.append("source manifest is missing or exceeds the validation limit")
+                elif hashlib.sha256(expected_manifest_path.read_bytes()).hexdigest() != expected_manifest_hash:
+                    issues.append("source manifest no longer matches the wrapper digest")
+            except OSError:
+                issues.append("source manifest could not be revalidated")
+        source_path = _resolved(run.get("source_speed_result_path"), folder)
+        if expected_source_hash and source_path:
+            try:
+                if not source_path.is_file() or source_path.stat().st_size > MAX_REPORT_BYTES:
+                    issues.append("source Speed report is missing or exceeds the validation limit")
+                else:
+                    digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+                    if digest != expected_source_hash:
+                        issues.append("source Speed report no longer matches the wrapper digest")
+            except OSError:
+                issues.append("source Speed report could not be revalidated")
+    manifest = _dict(report.get("manifest"))
+    manifest_path = _resolved(manifest.get("path"), folder)
+    manifest_hash = _nonempty(manifest.get("sha256"))
+    if manifest_path and manifest_hash:
+        try:
+            if not manifest_path.is_file() or manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+                issues.append("declared manifest is missing or exceeds the validation limit")
+            else:
+                digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+                if digest != manifest_hash:
+                    issues.append("manifest no longer matches the report digest")
+        except OSError:
+            issues.append("declared manifest could not be revalidated")
+    return issues
 
 
 def _kind_for(report: dict[str, Any] | None, run_kind: str) -> str | None:
@@ -311,7 +504,9 @@ def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: 
         except OSError:
             result_path = None
     report = _parse_report(result_path) if result_path is not None else None
+    report_was_read = report is not None
     report_issue = None
+    binding_issues: list[str] = []
     if report is not None:
         schema = _dict(report.get("result_schema"))
         expected_version = {"model_cleaver.load_fit_result": 3, "model_cleaver.speed_result": 1, "model_cleaver.quality_result": 1}.get(schema.get("name"))
@@ -324,17 +519,52 @@ def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: 
         elif expected_version is None:
             report_issue = "Unrecognized or unversioned result report; metrics unavailable."
             report = None
+        if report is not None and type(run.get("schema_version")) is int:
+            binding_issues = validate_run_report_binding(run, report, result_path)
+            if binding_issues:
+                report_issue = "Run/report binding rejected: " + "; ".join(binding_issues) + "."
+    wrapper_status = _nonempty(run.get("status")) or "Unavailable"
+    evaluator_status = _nonempty(_dict(report).get("status"), run.get("quality_status"), run.get("cli_status")) or "Unavailable"
+    current_wrapper = type(run.get("schema_version")) is int
+    accepted_dispositions = {"completed", "needs_manual_review"}
+    binding_ok = not binding_issues
+    if current_wrapper and report is not None and (wrapper_status not in accepted_dispositions or not binding_ok):
+        # Keep failed, stopped, rejected, and mismatched attempts visible, but
+        # never let a valid-looking report reverse the GUI's launch disposition.
+        trusted_report = None
+        status = wrapper_status if wrapper_status not in accepted_dispositions else "report_rejected"
+        if wrapper_status not in accepted_dispositions:
+            report_issue = f"Wrapper disposition {wrapper_status!r} rejects evaluator metrics for this attempt."
+        if wrapper_status in accepted_dispositions and not binding_ok:
+            report_issue = report_issue or "Run/report binding rejected; report metrics are not accepted."
+    elif current_wrapper and report is None and wrapper_status in accepted_dispositions:
+        trusted_report = None
+        status = "report_rejected" if report_was_read else "report_missing"
+        if not report_issue:
+            report_issue = "Current-format run wrapper has no readable report at its declared result path; no fallback report was used."
+    else:
+        trusted_report = report
+        status = evaluator_status if report is not None else wrapper_status
+    if current_wrapper and report is None and not report_issue:
+        report_issue = "Current-format run wrapper has no readable report at its declared result path; no fallback report was used."
     kind = _kind_for(report, kind_hint)
+    if kind is None and current_wrapper:
+        wrapper_kind = _kind_for(None, kind_hint)
+        if wrapper_kind is not None:
+            kind = wrapper_kind
+            trusted_report = None
+            status = "report_rejected"
+            report_issue = "Evaluator report type does not match the run wrapper kind; metrics are not accepted."
     # A supported run record can still appear when its report was lost; retain
     # the attempt with unavailable metrics and exact identity from the wrapper.
     if kind is None:
         return None
-    identity = _identity(run, report, kind)
-    status = _nonempty(_dict(report).get("status"), run.get("quality_status"), run.get("cli_status"), run.get("status")) or "Unavailable"
-    timestamp = _nonempty(_dict(report).get("generated_utc"), run.get("finished_utc"), run.get("started_utc")) or "Unavailable"
-    run_uuid = _nonempty(_dict(report).get("run_id"), run.get("quality_run_id"), run.get("cli_run_id"), run.get("run_id")) or "Unavailable"
+    identity = _identity(run, trusted_report, kind)
+    trusted_data = _dict(trusted_report)
+    timestamp = _nonempty(_dict(trusted_report).get("generated_utc"), run.get("finished_utc"), run.get("started_utc")) or "Unavailable"
+    run_uuid = _nonempty(_dict(trusted_report).get("run_id"), run.get("quality_run_id"), run.get("cli_run_id"), run.get("run_id")) or "Unavailable"
     result_path_text = str(result_path) if result_path is not None else "Unavailable"
-    family_parent = _nonempty(identity.get("parent_candidate_id"), _dict(report).get("parent_candidate_id"), _dict(report).get("parent_variant_id"))
+    family_parent = _nonempty(identity.get("parent_candidate_id"), _dict(trusted_report).get("parent_candidate_id"), _dict(trusted_report).get("parent_variant_id"))
     if kind == "Load & Fit":
         identity["artifact_path"] = identity["artifact_path"] or _nonempty(_dict(identity["model_identity"].get("artifact_path")).get("value"))
     return {
@@ -342,22 +572,25 @@ def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: 
         "kind": kind,
         "timestamp": timestamp,
         "status": status,
+        "wrapper_status": wrapper_status,
+        "evaluator_status": evaluator_status,
+        "wrapper_error": _nonempty(run.get("error")) or "Unavailable",
         "run_id": run_uuid,
         "run_folder": str(folder.resolve()),
         "run_record_path": str(record_path.resolve()),
         "result_path": result_path_text,
         "log_path": _nonempty(run.get("log_path")) or "Unavailable",
-        "config_path": _nonempty(run.get("config_path"), run.get("quality_config_path")) or _nonempty(_dict(_dict(report).get("config")).get("path")) or "Unavailable",
-        "config_sha256": _nonempty(run.get("config_sha256"), run.get("quality_config_sha256"), _dict(_dict(report).get("config")).get("sha256")) or "Unavailable",
+        "config_path": _nonempty(run.get("config_path"), run.get("quality_config_path")) or _nonempty(_dict(trusted_data.get("config")).get("path")) or "Unavailable",
+        "config_sha256": _nonempty(run.get("config_sha256"), run.get("quality_config_sha256"), _dict(trusted_data.get("config")).get("sha256")) or "Unavailable",
         "source_speed_path": _nonempty(run.get("source_speed_result_path")) or "Unavailable",
-        "source_speed_sha256": _nonempty(run.get("source_speed_result_sha256"), _dict(_dict(report).get("speed_result")).get("path_hash")) or "Unavailable",
-        "source_manifest_path": _nonempty(run.get("source_manifest_path"), _dict(_dict(report).get("manifest")).get("path")) or "Unavailable",
-        "source_manifest_id": _nonempty(run.get("source_manifest_id"), _dict(_dict(report).get("manifest")).get("manifest_id")) or "Unavailable",
-        "source_manifest_sha256": _nonempty(run.get("source_manifest_sha256"), _dict(_dict(report).get("manifest")).get("sha256")) or "Unavailable",
+        "source_speed_sha256": _nonempty(run.get("source_speed_result_sha256"), _dict(trusted_data.get("speed_result")).get("path_hash")) or "Unavailable",
+        "source_manifest_path": _nonempty(run.get("source_manifest_path"), _dict(trusted_data.get("manifest")).get("path")) or "Unavailable",
+        "source_manifest_id": _nonempty(run.get("source_manifest_id"), _dict(trusted_data.get("manifest")).get("manifest_id")) or "Unavailable",
+        "source_manifest_sha256": _nonempty(run.get("source_manifest_sha256"), _dict(trusted_data.get("manifest")).get("sha256")) or "Unavailable",
         "parent": family_parent or "Ancestry not recorded; timeline order does not imply parentage.",
-        "headline": _headline(kind, report) if report is not None else "Metrics unavailable · report not found or unreadable",
+        "headline": _headline(kind, trusted_report) if trusted_report is not None else ("Report not accepted · " + status if report is not None else "Metrics unavailable · report not found or unreadable"),
         "report_issue": report_issue or ("Report is unavailable, unreadable, oversized, or has an unsupported schema." if result_path is not None and report is None else None),
-        "report": report or {},
+        "report": trusted_report or {},
         "_report_size_bytes": report_size,
     }
 
@@ -398,6 +631,8 @@ def format_snapshot_details(snapshot: dict[str, Any]) -> str:
         f"Run type: {snapshot.get('kind', 'Unavailable')}",
         f"Recorded timestamp: {snapshot.get('timestamp', 'Unavailable')}",
         f"Status: {snapshot.get('status', 'Unavailable')}",
+        f"Wrapper disposition: {snapshot.get('wrapper_status', 'Unavailable')} · evaluator disposition: {snapshot.get('evaluator_status', 'Unavailable')}",
+        f"Wrapper diagnostic: {snapshot.get('wrapper_error', 'Unavailable')}",
         f"Saved family: {snapshot.get('family') or 'Unknown'} · grouping basis: {snapshot.get('family_source', 'Unavailable')}",
         f"Variant label: {snapshot.get('variant', 'Unavailable')}",
         f"Variant label source: {snapshot.get('variant_source', 'Unavailable')}",
