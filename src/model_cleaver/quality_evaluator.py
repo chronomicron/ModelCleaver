@@ -3,6 +3,8 @@
 Smoke mode sends bounded requests to an explicitly configured loopback endpoint
 and checkpoints each outcome. ``score-saved`` reads captured responses, applies
 manifest checks, and leaves subjective items pending review without model calls.
+The module is independent of Qt; it does not start or stop model services, and
+generated code in responses is never executed.
 
 Entry point: python -m model_cleaver.quality_evaluator / mc-quality.
 """

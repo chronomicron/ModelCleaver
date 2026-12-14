@@ -3,6 +3,10 @@
 Endpoint mode sends the shared manifest's excluded warm-up and exact prompts in
 order, checkpointing response/timing records for offline ``mc-quality``. The
 llama-bench importer and owned-child adapter remain separate measurement modes.
+The module is independent of Qt and does not start or stop model services.
+
+Entry point: ``python -m model_cleaver.speed_evaluator`` / ``mc-speed``.
+Version history: see Git history for this file.
 """
 
 from __future__ import annotations

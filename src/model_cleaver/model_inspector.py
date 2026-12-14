@@ -1,8 +1,9 @@
 """Read-only Linux runtime and model-placement snapshot CLI.
 
 The module inspects accessible `/proc` process metadata, local runtime APIs, selected
-llama.cpp process/journal startup logs, and optional `nvidia-smi` telemetry. It never
-starts or stops services and never reads model weight files. The JSON schema is
+llama.cpp process/journal startup logs, and optional `nvidia-smi` telemetry. It does
+not discover arbitrary user-created `tee` or redirected log files. It never starts or
+stops services and never reads model weight files. The JSON schema is
 designed for later consumption by the GUI; placement claims always carry source and
 confidence.
 

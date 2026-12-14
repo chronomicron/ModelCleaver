@@ -8,7 +8,7 @@ Treat each device as an independent memory budget. Record model artifact size se
 
 ## Working rules for agents
 
-- Read this file and the relevant project documentation before making changes.
+- Read this file and the relevant project documentation before making changes. For source edits, also read the scoped instructions in [`src/AGENTS.md`](src/AGENTS.md) and [`src/model_cleaver/AGENTS.md`](src/model_cleaver/AGENTS.md).
 - Inspect `git status` first. Preserve existing user changes; do not reset, overwrite, or reformat unrelated work.
 - Do not commit or push unless the user explicitly asks. The user pushes to GitHub themselves.
 - Keep original model artifacts intact. Experiments should use separately named copies or derived artifacts and record source revision and hashes.
@@ -29,6 +29,8 @@ Treat each device as an independent memory budget. Record model artifact size se
 - [`MODEL_BENCHMARK_METHODS.md`](MODEL_BENCHMARK_METHODS.md) — memory, speed, quality, and reliability evaluation methods.
 - [`Benchmark_methods_1.md`](Benchmark_methods_1.md), [`Benchmark_methods_2.md`](Benchmark_methods_2.md), and [`Benchmark_methods_3.md`](Benchmark_methods_3.md) — implementation roadmaps and current status for Load & Fit, Speed, and Quality CLI evaluators.
 - [`RELATED_WORK.md`](RELATED_WORK.md) — external tools, research, community reports, and their evidence limits.
+- [`src/AGENTS.md`](src/AGENTS.md) — source-wide implementation and portability guidance.
+- [`src/model_cleaver/AGENTS.md`](src/model_cleaver/AGENTS.md) — package-level source map, key functions, and data-flow ownership.
 - [`src/model_cleaver/README.md`](src/model_cleaver/README.md) — source-level module map.
 
 ### Application source
@@ -50,7 +52,7 @@ Treat each device as an independent memory budget. Record model artifact size se
 
 ## Current application scope
 
-Model Cleaver is an early Python/PySide6 desktop application. Existing areas include hardware discovery, software diagnostics, local model-artifact discovery, JSON profile persistence, local service controls, a run console, and initial speed/quality benchmark runners. Check the actual source before assuming a capability is complete. In particular, unattended optimization campaigns, a deterministic fit planner, cross-run trade-off visualizations, and automated recommendations remain planned work unless the code and current docs demonstrate otherwise.
+Model Cleaver is an early Python/PySide6 desktop application. Existing areas include hardware discovery, software diagnostics, local model-artifact discovery, JSON profile persistence, local service controls, a run console, standalone Load & Fit/Speed/Quality evaluators, asynchronous Speed capture and saved-answer Quality scoring in the Benchmarks page, and a bounded read-only family history view. Check the actual source before assuming a capability is complete. In particular, GUI-launched Load & Fit, model startup timing, controlled paired comparisons, unattended optimization campaigns, a deterministic fit planner, cross-run trade-off visualizations, and automated recommendations remain planned work unless the code and current docs demonstrate otherwise.
 
 ## Development and launch
 
@@ -72,7 +74,7 @@ The GUI currently uses PySide6 Essentials; do not add Qt WebEngine unless a conc
 
 ## Hardware and benchmark context
 
-The recorded baseline is two separate 8 GiB Pascal cards: NVIDIA GeForce GTX 1070 Ti and GTX 1070, both compute capability 6.1. A user-provided historical `nvidia-smi` snapshot reported driver 580.178.04 and CUDA 13.0, and earlier diagnostics reported a basic Triton kernel on both cards. These are historical facts, not proof of current driver/runtime readiness. Re-scan active hardware before formal benchmarks.
+The recorded baseline is two separate 8 GiB Pascal cards: NVIDIA GeForce GTX 1070 Ti and GTX 1070, both compute capability 6.1. A user-provided `nvidia-smi` snapshot from Dec 13, 2026 reported driver 580.196.07 and CUDA 13.0; the older Dec 3 snapshot reported driver 580.178.04. Earlier diagnostics reported a basic Triton kernel on both cards. These are dated observations, not proof of current driver/runtime readiness. Re-scan active hardware before formal benchmarks.
 
 The project has a first Inkling-2-Mini experiment and local run artifacts. Use the experiment README and raw records for exact conditions. Do not generalize its results to other machines or claim a precise retained-intelligence percentage from a small task suite.
 
