@@ -2,9 +2,12 @@
 
 Speed measurements are owned by the Qt-independent ``mc-speed`` CLI; this widget
 writes its config, runs it asynchronously, validates its JSON result, and keeps each
-run's raw output inspectable. Existing fixed-task checks still use their current
-runner. Nothing here downloads models or changes weights. GPU selection comes from
-the Hardware page.
+run's raw output inspectable. Saved endpoint responses can be scored through the
+Qt-independent ``mc-quality`` CLI without another model request. Existing fixed-task
+checks still use their current runner. The page also reads a bounded, read-only
+family history from app-managed run folders; it does not infer model ancestry.
+Nothing here downloads models or changes weights. GPU selection comes from the
+Hardware page.
 Entry point: `BenchmarksPage`; instantiated by `MainWindow` and supplied selected GPU IDs and service candidates.
 Version history: see Git history for this file."""
 
@@ -33,14 +36,23 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from model_cleaver.profile import AppProfile
+from model_cleaver.benchmark_history import format_snapshot_details, scan_history
+
+
+MAX_QUALITY_SPEED_RESULT_BYTES = 8 * 1024 * 1024
+MAX_QUALITY_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_SPEED_HISTORY_SCAN_DIRS = 100
 
 
 def _cpu_thermal_throttle_counters() -> dict[str, int]:
@@ -67,8 +79,20 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _read_bounded_json(path: Path, limit: int, label: str) -> tuple[dict, bytes]:
+    """Read one local report/config with a hard size cap before JSON decoding."""
+    with path.open("rb") as source:
+        raw = source.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{label} exceeds the {limit // (1024 * 1024)} MiB UI review limit")
+    value = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must contain a JSON object")
+    return value, raw
+
+
 class BenchmarksPage(QWidget):
-    """Runs llama-bench and the project's fixed local quality prompt suite."""
+    """Launches standalone speed and saved-response quality runs from the GUI."""
 
     profile_save_requested = Signal()
 
@@ -93,6 +117,13 @@ class BenchmarksPage(QWidget):
         self._speed_result_path: Path | None = None
         self._speed_config_sha256 = ""
         self._latest_run_dir: Path | None = None
+        self._quality_config_path: Path | None = None
+        self._quality_result_path: Path | None = None
+        self._latest_quality_run_dir: Path | None = None
+        self._quality_config_sha256 = ""
+        self._quality_source_data: dict | None = None
+        self._history_snapshots: list[dict] = []
+        self._selected_history_snapshot: dict | None = None
         self._activity_label = ""
         self._stop_requested = False
         self._cpu_throttle_timer = QTimer(self)
@@ -107,6 +138,7 @@ class BenchmarksPage(QWidget):
         settings = profile.extra_settings.get("benchmark_settings", {})
         if not isinstance(settings, dict):
             settings = {}
+        self._preferred_quality_speed_path = str(settings.get("quality_speed_result_path", ""))
         self._preferred_speed_endpoint_service_id = str(settings.get("speed_endpoint_service_id", ""))
         self._preferred_speed_endpoint_model_id = str(settings.get("speed_endpoint_model_id", ""))
 
@@ -215,6 +247,85 @@ class BenchmarksPage(QWidget):
         speed_layout.addWidget(self.open_speed_run_button, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addWidget(speed_box)
 
+        quality_pilot_box = QGroupBox("Quality pilot · score saved speed responses")
+        quality_pilot_layout = QVBoxLayout(quality_pilot_box)
+        source_row = QHBoxLayout()
+        self.quality_source_combo = QComboBox()
+        self.quality_source_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.quality_source_combo.setMinimumContentsLength(52)
+        self.quality_source_combo.currentIndexChanged.connect(self._show_quality_source)
+        self.refresh_quality_sources_button = QPushButton("Refresh")
+        self.refresh_quality_sources_button.clicked.connect(self.refresh_quality_sources)
+        source_row.addWidget(self.quality_source_combo, 1)
+        source_row.addWidget(self.refresh_quality_sources_button)
+        quality_pilot_layout.addLayout(source_row)
+        self.quality_source_label = QLabel("Choose a completed ten-response mc-speed endpoint pilot. Scoring uses saved answers and sends no model requests.")
+        self.quality_source_label.setWordWrap(True)
+        quality_pilot_layout.addWidget(self.quality_source_label)
+        self.run_quality_score_button = QPushButton("Score saved responses")
+        self.run_quality_score_button.setObjectName("startButton")
+        self.run_quality_score_button.clicked.connect(self.score_saved_speed_responses)
+        self.run_quality_score_button.setEnabled(False)
+        quality_pilot_layout.addWidget(self.run_quality_score_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.quality_result_label = QLabel("No saved-response quality report loaded in this session.")
+        self.quality_result_label.setWordWrap(True)
+        quality_pilot_layout.addWidget(self.quality_result_label)
+        self.open_quality_run_button = QPushButton("Open latest Quality run folder")
+        self.open_quality_run_button.setEnabled(False)
+        self.open_quality_run_button.clicked.connect(self._open_latest_quality_run)
+        quality_pilot_layout.addWidget(self.open_quality_run_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.quality_items_tree = QTreeWidget()
+        self.quality_items_tree.setColumnCount(3)
+        self.quality_items_tree.setHeaderLabels(["Pilot item", "Result", "Checks / review"])
+        self.quality_items_tree.setRootIsDecorated(False)
+        self.quality_items_tree.setAlternatingRowColors(True)
+        self.quality_items_tree.setMaximumHeight(210)
+        quality_pilot_layout.addWidget(self.quality_items_tree)
+        layout.addWidget(quality_pilot_box)
+
+        history_box = QGroupBox("Model family benchmark history")
+        history_layout = QVBoxLayout(history_box)
+        history_toolbar = QHBoxLayout()
+        self.history_family_combo = QComboBox()
+        self.history_family_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.history_family_combo.setMinimumContentsLength(36)
+        self.history_family_combo.currentIndexChanged.connect(self._show_family_history)
+        self.refresh_history_button = QPushButton("Refresh history")
+        self.refresh_history_button.clicked.connect(self.refresh_family_history)
+        history_toolbar.addWidget(QLabel("Saved family / exact identity"))
+        history_toolbar.addWidget(self.history_family_combo, 1)
+        history_toolbar.addWidget(self.refresh_history_button)
+        history_layout.addLayout(history_toolbar)
+        self.history_note = QLabel("History groups by saved family label. When family metadata is missing, only the same exact runtime ID, artifact path, or digest can be linked; chronological order does not establish ancestry.")
+        self.history_note.setWordWrap(True)
+        history_layout.addWidget(self.history_note)
+        self.history_tree = QTreeWidget()
+        self.history_tree.setColumnCount(7)
+        self.history_tree.setHeaderLabels(["Timestamp", "Type", "Model / variant", "Artifact / size", "Parameters / quant", "Status", "Headline metric"])
+        self.history_tree.setAlternatingRowColors(True)
+        self.history_tree.setRootIsDecorated(False)
+        self.history_tree.setMinimumHeight(180)
+        self.history_tree.setMaximumHeight(280)
+        self.history_tree.itemSelectionChanged.connect(self._show_family_history_details)
+        history_layout.addWidget(self.history_tree)
+        self.history_details = QPlainTextEdit()
+        self.history_details.setReadOnly(True)
+        self.history_details.setPlaceholderText("Select a snapshot to inspect its exact identity, artifact, settings, linked reports, and run folder.")
+        self.history_details.setMaximumHeight(220)
+        history_layout.addWidget(self.history_details)
+        history_actions = QHBoxLayout()
+        self.open_history_folder_button = QPushButton("Open selected run folder")
+        self.open_history_folder_button.setEnabled(False)
+        self.open_history_folder_button.clicked.connect(self._open_history_folder)
+        self.open_history_result_button = QPushButton("Open selected report")
+        self.open_history_result_button.setEnabled(False)
+        self.open_history_result_button.clicked.connect(self._open_history_result)
+        history_actions.addStretch(1)
+        history_actions.addWidget(self.open_history_folder_button)
+        history_actions.addWidget(self.open_history_result_button)
+        history_layout.addLayout(history_actions)
+        layout.addWidget(history_box)
+
         quality_box = QGroupBox("Fixed task checks · active local model")
         quality_layout = QVBoxLayout(quality_box)
         quality_form = QFormLayout()
@@ -260,6 +371,8 @@ class BenchmarksPage(QWidget):
 
         self.refresh_models()
         self._refresh_speed_endpoint_choices([])
+        self.refresh_quality_sources()
+        self.refresh_family_history()
         self._set_running(False)
         scroll_area.setWidget(content)
         outer_layout.addWidget(scroll_area)
@@ -753,6 +866,424 @@ class BenchmarksPage(QWidget):
             history = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "benchmarks"
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(history)))
 
+    @staticmethod
+    def _benchmark_history_root() -> Path:
+        return Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "benchmarks"
+
+    def refresh_quality_sources(self) -> None:
+        """List recent completed endpoint pilot reports without walking outside run folders."""
+        previous = self.quality_source_combo.currentData()
+        preferred = previous.get("path") if isinstance(previous, dict) else self._preferred_quality_speed_path
+        self.quality_source_combo.blockSignals(True)
+        self.quality_source_combo.clear()
+        candidates: list[dict] = []
+        root = self._benchmark_history_root()
+        try:
+            # Run directory names start with sortable UTC-like timestamps, so
+            # listing recent runs does not need to stat every historical entry.
+            folders = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: path.name, reverse=True)
+        except OSError:
+            folders = []
+        for folder in folders[:MAX_SPEED_HISTORY_SCAN_DIRS]:
+            record_path = folder / "run.json"
+            try:
+                record, _raw = _read_bounded_json(record_path, 256 * 1024, "benchmark run record")
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                continue
+            if (
+                record.get("kind") != "mc-speed"
+                or record.get("mode") != "endpoint"
+                or record.get("status") != "completed"
+                or record.get("cli_status") != "completed"
+            ):
+                continue
+            result_path = Path(str(record.get("result_path", ""))).expanduser().resolve(strict=False)
+            try:
+                if not result_path.is_relative_to(folder.resolve()) or not result_path.is_file():
+                    continue
+                if result_path.stat().st_size > MAX_QUALITY_SPEED_RESULT_BYTES:
+                    continue
+            except OSError:
+                continue
+            model_id = record.get("model_id") or "model identity unavailable"
+            service = record.get("service") or "local endpoint"
+            candidates.append({
+                "path": str(result_path),
+                "speed_run_id": record.get("cli_run_id"),
+                "folder_id": record.get("run_id", folder.name),
+                "service": service,
+                "model_id": model_id,
+                "label": f"{service} · {model_id} · {folder.name}",
+            })
+        for candidate in candidates:
+            self.quality_source_combo.addItem(candidate["label"], candidate)
+        self.quality_source_combo.blockSignals(False)
+        if not candidates:
+            self.quality_source_combo.addItem("No completed endpoint pilot reports found", None)
+            self.quality_source_combo.setEnabled(False)
+            self.run_quality_score_button.setEnabled(False)
+            self._quality_source_data = None
+            self.quality_source_label.setText("Complete an endpoint pilot with mc-speed first. This scorer reads saved answers and makes no model requests.")
+            return
+        self.quality_source_combo.setEnabled(True)
+        target = preferred
+        selected_index = next((i for i in range(self.quality_source_combo.count()) if self.quality_source_combo.itemData(i, Qt.ItemDataRole.UserRole).get("path") == target), 0) if target else 0
+        self.quality_source_combo.setCurrentIndex(selected_index)
+        self._show_quality_source(selected_index)
+
+    def _load_verified_speed_source(self, result_path: Path, expected_run_id: str | None = None) -> dict:
+        speed, raw = _read_bounded_json(result_path, MAX_QUALITY_SPEED_RESULT_BYTES, "mc-speed result")
+        if speed.get("result_schema") != {"name": "model_cleaver.speed_result", "version": 1} or speed.get("schema_version") != 1:
+            raise ValueError("source is not mc-speed result schema 1")
+        if speed.get("status") != "completed" or speed.get("execution", {}).get("mode") != "endpoint":
+            raise ValueError("source must be a completed endpoint capture")
+        try:
+            uuid.UUID(speed.get("run_id", ""))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("source speed run ID is missing or invalid") from exc
+        if expected_run_id and speed["run_id"] != expected_run_id:
+            raise ValueError("source result run ID no longer matches its run-history record")
+        execution_path = Path(str(speed.get("execution", {}).get("result_path", ""))).resolve(strict=False)
+        if execution_path != result_path.resolve(strict=False):
+            raise ValueError("source result points to a different output path")
+        selection = speed.get("selection", {})
+        model_id = selection.get("runtime_model_id") if isinstance(selection, dict) else None
+        if not isinstance(model_id, str) or not model_id:
+            raise ValueError("source endpoint model ID is unavailable")
+        if not isinstance(speed.get("runtime"), dict):
+            raise ValueError("source runtime identity is unavailable")
+        manifest_info = speed.get("manifest", {})
+        manifest_path = Path(str(manifest_info.get("path", ""))).expanduser().resolve(strict=False)
+        if not manifest_path.is_file() or manifest_path.stat().st_size > MAX_QUALITY_MANIFEST_BYTES:
+            raise ValueError("source pilot manifest is unavailable or exceeds the read limit")
+        manifest, manifest_bytes = _read_bounded_json(manifest_path, MAX_QUALITY_MANIFEST_BYTES, "pilot manifest")
+        manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+        if manifest_info.get("sha256") != manifest_hash:
+            raise ValueError("pilot manifest hash does not match the speed report")
+        if manifest_info.get("manifest_id") != manifest.get("manifest_id"):
+            raise ValueError("pilot manifest ID does not match the speed report")
+        if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1 or not isinstance(manifest.get("items"), list) or len(manifest["items"]) != 10:
+            raise ValueError("source manifest is not the supported ten-item pilot")
+        if any(not isinstance(item, dict) for item in manifest["items"]):
+            raise ValueError("source pilot manifest contains a malformed item")
+        manifest_ids = [item.get("id") for item in manifest["items"]]
+        if len(manifest_ids) != 10 or len(set(manifest_ids)) != 10:
+            raise ValueError("source pilot manifest item IDs are invalid")
+        capture = speed.get("response_capture", {})
+        records = capture.get("records", []) if isinstance(capture, dict) else []
+        record_map = {item.get("item_id") or item.get("id"): item for item in records if isinstance(item, dict)}
+        if len(record_map) != 10 or set(record_map) != set(manifest_ids):
+            raise ValueError("source report does not contain exactly the manifest's ten response records")
+        if any(record.get("status") != "completed" or not isinstance(record.get("response_text"), str) for record in record_map.values()):
+            raise ValueError("source report has incomplete responses; only completed pilots can be scored here")
+        return {
+            "path": str(result_path.resolve()),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "speed": speed,
+            "manifest": manifest,
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": manifest_hash,
+        }
+
+    def _show_quality_source(self, index: int = -1) -> None:
+        data = self.quality_source_combo.itemData(index) if index >= 0 else self.quality_source_combo.currentData()
+        if not isinstance(data, dict):
+            self._quality_source_data = None
+            self.run_quality_score_button.setEnabled(False)
+            self.quality_source_label.setText("Choose a completed ten-response mc-speed endpoint pilot. Scoring uses saved answers and sends no model requests.")
+            return
+        try:
+            verified = self._load_verified_speed_source(Path(data["path"]), data.get("speed_run_id"))
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+            self._quality_source_data = None
+            self.run_quality_score_button.setEnabled(False)
+            self.quality_source_label.setText(f"Selected speed report is unavailable or invalid: {exc}")
+            return
+        speed = verified["speed"]
+        if data.get("model_id") and speed["selection"].get("runtime_model_id") != data["model_id"]:
+            self._quality_source_data = None
+            self.run_quality_score_button.setEnabled(False)
+            self.quality_source_label.setText("Selected speed report model ID differs from its benchmark history record.")
+            return
+        runtime = speed.get("runtime", {}).get("name", data.get("service", "runtime unavailable"))
+        self._quality_source_data = {**verified, "source": data}
+        self._preferred_quality_speed_path = verified["path"]
+        self.run_quality_score_button.setEnabled(self._process is None)
+        self.quality_source_label.setText(
+            f"Verified completed pilot · {speed['selection']['runtime_model_id']} · {runtime} · speed run {speed['run_id']} · manifest {verified['manifest_sha256'][:12]}… "
+            "Scoring reuses its ten saved answers; no requests are sent. Generated code stays unexecuted and pending manual review."
+        )
+
+    def score_saved_speed_responses(self) -> None:
+        data = self.quality_source_combo.currentData()
+        if not isinstance(data, dict):
+            self.quality_result_label.setText("Select a verified completed endpoint pilot first.")
+            return
+        try:
+            source = self._load_verified_speed_source(Path(data["path"]), data.get("speed_run_id"))
+            label = self.quality_run_label.text().strip() or "saved-pilot"
+            run_dir = self._run_directory("quality", label)
+            self._latest_run_dir = run_dir
+            self._latest_quality_run_dir = run_dir
+            self._quality_config_path = run_dir / "mc-quality-config.json"
+            self._quality_result_path = run_dir / "quality-result.json"
+            config = {
+                "schema_version": 1,
+                "mode": "score-saved",
+                "manifest_path": source["manifest_path"],
+                "speed_result_path": source["path"],
+                "output_path": str(self._quality_result_path),
+                "run_label": run_dir.name,
+                "human_output": True,
+            }
+            config_bytes = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            self._quality_config_path.write_bytes(config_bytes)
+            self._quality_config_sha256 = hashlib.sha256(config_bytes).hexdigest()
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
+            self.quality_result_label.setText(f"Could not prepare quality scoring run: {exc}")
+            return
+        arguments = ["-m", "model_cleaver.quality_evaluator", "--config", str(self._quality_config_path), "--output", str(self._quality_result_path)]
+        speed = source["speed"]
+        details = {
+            "mode": "score-saved",
+            "quality_config_path": str(self._quality_config_path),
+            "quality_config_sha256": self._quality_config_sha256,
+            "quality_result_path": str(self._quality_result_path),
+            "run_label": run_dir.name,
+            "source_speed_result_path": source["path"],
+            "source_speed_result_sha256": source["sha256"],
+            "source_speed_run_id": speed["run_id"],
+            "source_selection": speed["selection"],
+            "source_runtime": speed.get("runtime", {}),
+            "source_manifest_path": source["manifest_path"],
+            "source_manifest_id": speed["manifest"].get("manifest_id"),
+            "source_manifest_sha256": source["manifest_sha256"],
+        }
+        if not self._begin_process(sys.executable, arguments, "mc-quality-score", label, run_dir=run_dir):
+            return
+        self._record.update(details)
+        self._save_record()
+        self.quality_items_tree.clear()
+        self.quality_result_label.setText(f"Scoring saved answers; no model requests will be made. Results: {self._quality_result_path}")
+        self._save_benchmark_settings()
+
+    def _validated_quality_result(self) -> dict:
+        if self._quality_result_path is None or self._quality_config_path is None:
+            raise ValueError("quality run paths were not recorded")
+        result, _raw = _read_bounded_json(self._quality_result_path, MAX_QUALITY_SPEED_RESULT_BYTES, "mc-quality result")
+        if result.get("result_schema") != {"name": "model_cleaver.quality_result", "version": 1} or result.get("schema_version") != 1:
+            raise ValueError("quality result schema/version is missing or unsupported")
+        if result.get("status") not in {"completed", "needs_manual_review", "partial_missing_responses"}:
+            raise ValueError("quality report status is missing or unrecognized")
+        try:
+            uuid.UUID(result.get("run_id", ""))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("quality report run ID is missing or invalid") from exc
+        config = result.get("config", {})
+        speed_ref = result.get("speed_result", {})
+        manifest_ref = result.get("manifest", {})
+        execution = result.get("execution", {})
+        if not all(isinstance(value, dict) for value in (config, speed_ref, manifest_ref, execution)):
+            raise ValueError("quality report identity sections must be JSON objects")
+        if Path(str(config.get("path", ""))).resolve(strict=False) != self._quality_config_path.resolve(strict=False):
+            raise ValueError("quality report config path does not match this run")
+        if config.get("sha256") != self._quality_config_sha256:
+            raise ValueError("quality report config digest does not match the saved config")
+        _config, config_bytes = _read_bounded_json(self._quality_config_path, 256 * 1024, "mc-quality config")
+        if hashlib.sha256(config_bytes).hexdigest() != self._quality_config_sha256:
+            raise ValueError("saved mc-quality config changed while the run was active")
+        if Path(str(execution.get("result_path", ""))).resolve(strict=False) != self._quality_result_path.resolve(strict=False):
+            raise ValueError("quality report output path does not match this run")
+        if execution.get("model_requests_made") != 0 or execution.get("response_source") != "saved speed_result.response_capture":
+            raise ValueError("quality report does not attest to offline saved-response scoring")
+        source_path = Path(self._record["source_speed_result_path"])
+        source = self._load_verified_speed_source(source_path, self._record.get("source_speed_run_id"))
+        if source["sha256"] != self._record.get("source_speed_result_sha256"):
+            raise ValueError("source speed report changed while quality scoring was running")
+        if source["manifest_sha256"] != self._record.get("source_manifest_sha256"):
+            raise ValueError("source manifest changed while quality scoring was running")
+        speed = source["speed"]
+        if speed.get("selection") != self._record.get("source_selection") or speed.get("runtime") != self._record.get("source_runtime"):
+            raise ValueError("source speed model/runtime identity changed since this quality run was configured")
+        if speed_ref.get("run_id") != speed.get("run_id") or speed_ref.get("path_hash") != source["sha256"]:
+            raise ValueError("quality report does not link to the selected speed run and exact result hash")
+        if speed_ref.get("result_schema") != speed.get("result_schema") or speed_ref.get("selection") != speed.get("selection") or speed_ref.get("runtime") != speed.get("runtime"):
+            raise ValueError("quality report model/runtime identity differs from the selected speed run")
+        if manifest_ref.get("sha256") != source["manifest_sha256"] or manifest_ref.get("manifest_id") != speed["manifest"].get("manifest_id"):
+            raise ValueError("quality report manifest identity does not match the selected pilot")
+        items = result.get("items")
+        expected_ids = [item["id"] for item in source["manifest"]["items"]]
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items) or [item.get("id") for item in items] != expected_ids:
+            raise ValueError("quality report items do not match the exact ordered pilot manifest")
+        counts = result.get("counts", {})
+        if not isinstance(counts, dict) or counts.get("scheduled") != len(expected_ids):
+            raise ValueError("quality report scheduled-item count does not match the pilot")
+        if any(not isinstance(item.get("scoring"), dict) or item["scoring"].get("status") not in {"scored", "pending_manual_review", "not_captured", "unscorable"} for item in items):
+            raise ValueError("quality report contains an unrecognized per-item scoring status")
+        if any(item["scoring"].get("status") == "scored" and type(item["scoring"].get("passed")) is not bool for item in items):
+            raise ValueError("scored quality items must include a boolean pass/fail result")
+        count_fields = ("scored", "passed", "failed", "pending_manual_review", "not_captured", "unscorable")
+        if any(type(counts.get(field)) is not int or counts[field] < 0 for field in count_fields):
+            raise ValueError("quality report contains invalid item counts")
+        statuses = [item["scoring"]["status"] for item in items]
+        observed = {
+            "scored": statuses.count("scored"),
+            "pending_manual_review": statuses.count("pending_manual_review"),
+            "not_captured": statuses.count("not_captured"),
+            "unscorable": statuses.count("unscorable"),
+            "passed": sum(item["scoring"].get("passed") is True for item in items if item["scoring"]["status"] == "scored"),
+        }
+        observed["failed"] = observed["scored"] - observed["passed"]
+        if any(counts.get(field) != value for field, value in observed.items()):
+            raise ValueError("quality report counts do not agree with per-item outcomes")
+        if result["status"] == "completed" and (counts.get("pending_manual_review") or counts.get("not_captured") or counts.get("unscorable")):
+            raise ValueError("quality report status conflicts with its item counts")
+        if result["status"] == "needs_manual_review" and (not counts.get("pending_manual_review") or counts.get("not_captured") or counts.get("unscorable")):
+            raise ValueError("quality report status conflicts with its manual-review and missing-item counts")
+        if result["status"] == "partial_missing_responses" and not (counts.get("not_captured") or counts.get("unscorable")):
+            raise ValueError("quality report claims missing responses but all items are accounted for")
+        return result
+
+    def _show_quality_result(self, result: dict) -> str:
+        counts = result.get("counts", {})
+        selected = result.get("speed_result", {}).get("selection", {})
+        model_id = selected.get("runtime_model_id") or selected.get("variant") or "model identity unavailable"
+        label = (
+            f"{model_id} · Quality {result.get('status')} · passed {counts.get('passed', 0)}/{counts.get('scored', 0)} scored · "
+            f"failed {counts.get('failed', 0)} · pending manual review {counts.get('pending_manual_review', 0)} · "
+            f"not captured/unscorable {counts.get('not_captured', 0) + counts.get('unscorable', 0)}"
+        )
+        self.quality_result_label.setText(f"{label}. Report: {self._quality_result_path}")
+        self.quality_items_tree.clear()
+        for item in result.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            scoring = item.get("scoring", {})
+            state = scoring.get("status", "unavailable")
+            if state == "scored":
+                checks = scoring.get("checks", [])
+                passed = sum(check.get("passed") is True for check in checks if isinstance(check, dict))
+                total = len(checks)
+                outcome = "PASS" if scoring.get("passed") else "FAIL"
+                detail = f"{passed}/{total} deterministic checks"
+            elif state == "pending_manual_review":
+                outcome = "Manual review pending"
+                detail = "Subjective item · response retained, code not executed"
+            else:
+                outcome = state.replace("_", " ").capitalize()
+                detail = scoring.get("reason", "No automated score available")
+            row = QTreeWidgetItem([str(item.get("id", "item")), outcome, detail])
+            row.setText(0, f"{item.get('id', 'item')} · {item.get('family') or 'unclassified'}")
+            self.quality_items_tree.addTopLevelItem(row)
+            for check in scoring.get("checks", []) if isinstance(scoring.get("checks"), list) else []:
+                if isinstance(check, dict):
+                    child = QTreeWidgetItem(["", "PASS" if check.get("passed") else "FAIL", str(check.get("name", "criterion"))])
+                    row.addChild(child)
+            rubric = scoring.get("rubric", {})
+            for criterion in rubric.get("criteria", []) if isinstance(rubric, dict) else []:
+                row.addChild(QTreeWidgetItem(["", "Review", str(criterion)]))
+            if state == "pending_manual_review" and isinstance(item.get("response_text"), str):
+                answer = item["response_text"]
+                preview = " ".join(answer.split())
+                response_row = QTreeWidgetItem(["", "Saved response", preview[:700] + ("…" if len(preview) > 700 else "")])
+                response_row.setToolTip(2, answer)
+                row.addChild(response_row)
+        self.quality_items_tree.expandAll()
+        return label
+
+    def _open_latest_quality_run(self) -> None:
+        if self._latest_quality_run_dir is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._latest_quality_run_dir)))
+
+    def refresh_family_history(self) -> None:
+        """Refresh the bounded, read-only history index under app benchmark data."""
+        selected_key = self.history_family_combo.currentData()
+        self._history_snapshots = scan_history(self._benchmark_history_root())
+        groups: dict[str, tuple[str, int]] = {}
+        for snapshot in self._history_snapshots:
+            key = snapshot["group_key"]
+            label, count = groups.get(key, (snapshot["family_label"], 0))
+            groups[key] = (label, count + 1)
+        self.history_family_combo.blockSignals(True)
+        self.history_family_combo.clear()
+        self.history_family_combo.addItem(f"All recorded families ({len(self._history_snapshots)})", "")
+        for key, (label, count) in sorted(groups.items(), key=lambda item: item[1][0].casefold()):
+            self.history_family_combo.addItem(f"{label} · {count} snapshot(s)", key)
+        self.history_family_combo.blockSignals(False)
+        restored = next((index for index in range(self.history_family_combo.count()) if self.history_family_combo.itemData(index) == selected_key), 0)
+        self.history_family_combo.setCurrentIndex(restored)
+        self.history_note.setText(
+            f"Showing {len(self._history_snapshots)} saved snapshot(s) from the local benchmark history. Runs group by an exact saved family label; when absent, only identical runtime IDs, artifact paths, or digests are linked. Chronological order does not establish ancestry; missing metadata stays unavailable."
+            if self._history_snapshots else
+            "No recognized benchmark snapshots are recorded in the local benchmark history yet. CLI reports outside a Model Cleaver run folder are not scanned."
+        )
+        self._show_family_history()
+
+    def _show_family_history(self, *_args) -> None:
+        group_key = self.history_family_combo.currentData()
+        selected = [item for item in self._history_snapshots if not group_key or item["group_key"] == group_key]
+        self.history_tree.clear()
+        self._selected_history_snapshot = None
+        for snapshot in selected:
+            size = snapshot.get("artifact_size_bytes")
+            size_text = f"{size / (1024 ** 3):.2f} GiB" if isinstance(size, int) else "Unavailable"
+            artifact_path = snapshot.get("artifact_path")
+            artifact = Path(artifact_path).name if artifact_path else ("Runtime-managed" if snapshot.get("runtime_model_id") else "Unavailable")
+            name = snapshot.get("model_name", "Unavailable")
+            variant = snapshot.get("variant", "Variant unavailable")
+            model_variant = variant if name in {"Unavailable", variant} else f"{name} · {variant}"
+            parameter_count = snapshot.get("parameter_count")
+            quantization = snapshot.get("quantization")
+            parameter_quant = " · ".join(str(value) for value in (parameter_count, quantization) if value is not None) or "Unavailable"
+            row = QTreeWidgetItem([
+                snapshot.get("timestamp", "Unavailable"), snapshot.get("kind", "Unavailable"),
+                model_variant, f"{artifact} · {size_text}", parameter_quant,
+                snapshot.get("status", "Unavailable"), snapshot.get("headline", "Unavailable"),
+            ])
+            row.setData(0, Qt.ItemDataRole.UserRole, snapshot)
+            row.setToolTip(2, f"Model name: {name}\nVariant: {variant}\nFamily: {snapshot.get('family') or 'Unknown'}")
+            row.setToolTip(3, snapshot.get("artifact_path") or "Artifact path unavailable")
+            row.setToolTip(4, f"Parameter count: {parameter_count if parameter_count is not None else 'Unavailable'}\nQuantization/format: {quantization or 'Unavailable'}")
+            self.history_tree.addTopLevelItem(row)
+        for column in range(self.history_tree.columnCount()):
+            self.history_tree.resizeColumnToContents(column)
+        if self.history_tree.topLevelItemCount():
+            # The scanner sorts chronologically so the newest available point is
+            # selected by default while the full family timeline remains visible.
+            last_known = next((self.history_tree.topLevelItem(index) for index in range(self.history_tree.topLevelItemCount() - 1, -1, -1) if self.history_tree.topLevelItem(index).text(0) != "Unavailable"), None)
+            last = last_known or self.history_tree.topLevelItem(self.history_tree.topLevelItemCount() - 1)
+            self.history_tree.setCurrentItem(last)
+            self.history_tree.scrollToItem(last)
+        else:
+            self.history_details.clear()
+            self.open_history_folder_button.setEnabled(False)
+            self.open_history_result_button.setEnabled(False)
+
+    def _show_family_history_details(self) -> None:
+        item = self.history_tree.currentItem()
+        snapshot = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        self._selected_history_snapshot = snapshot if isinstance(snapshot, dict) else None
+        if self._selected_history_snapshot is None:
+            self.history_details.clear()
+            self.open_history_folder_button.setEnabled(False)
+            self.open_history_result_button.setEnabled(False)
+            return
+        self.history_details.setPlainText(format_snapshot_details(self._selected_history_snapshot))
+        self.open_history_folder_button.setEnabled(bool(self._selected_history_snapshot.get("run_folder")))
+        report = self._selected_history_snapshot.get("result_path")
+        self.open_history_result_button.setEnabled(isinstance(report, str) and report != "Unavailable")
+
+    def _open_history_folder(self) -> None:
+        snapshot = self._selected_history_snapshot
+        if snapshot and snapshot.get("run_folder"):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(snapshot["run_folder"]))
+
+    def _open_history_result(self) -> None:
+        snapshot = self._selected_history_snapshot
+        report = snapshot.get("result_path") if snapshot else None
+        if isinstance(report, str) and report != "Unavailable":
+            QDesktopServices.openUrl(QUrl.fromLocalFile(report))
+
     def run_quality_checks(self) -> None:
         endpoint = self.server_url.text().strip()
         if not endpoint.startswith(("http://", "https://")):
@@ -806,6 +1337,7 @@ class BenchmarksPage(QWidget):
             "tensor_split": self.tensor_split.text().strip(),
             "speed_endpoint_service_id": endpoint.get("service_id") if isinstance(endpoint, dict) else "",
             "speed_endpoint_model_id": endpoint.get("selected_model_id") if isinstance(endpoint, dict) else "",
+            "quality_speed_result_path": self._preferred_quality_speed_path,
             "server_url": self.server_url.text().strip(),
             "loaded_model_label": self.loaded_model_label.text().strip(),
             "server_model_id": self.server_model_id.text().strip(),
@@ -889,6 +1421,25 @@ class BenchmarksPage(QWidget):
                 error = f"mc-speed result could not be validated: {exc}"
                 self.speed_result_label.setText(f"Result not accepted: {error} Saved run data: {self._record_path}")
             self.open_speed_run_button.setEnabled(self._latest_run_dir is not None)
+        quality_summary = ""
+        if self._record.get("kind") == "mc-quality-score":
+            try:
+                result = self._validated_quality_result()
+                self._record["quality_run_id"] = result["run_id"]
+                self._record["quality_status"] = result["status"]
+                quality_summary = self._show_quality_result(result)
+                if status == "completed" and result["status"] == "needs_manual_review":
+                    status = "needs_manual_review"
+                elif status == "completed" and result["status"] != "completed":
+                    status = "partial_report"
+                    error = f"mc-quality reported {result['status']}; partial result retained for review."
+                elif status != "completed":
+                    self.quality_result_label.setText(f"Run {status}; saved result status: {result['status']}. {quality_summary}")
+            except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError, ValueError) as exc:
+                status = "invalid_result" if status == "completed" else status
+                error = f"mc-quality result could not be validated: {exc}"
+                self.quality_result_label.setText(f"Result not accepted: {error} Saved run data: {self._record_path}")
+            self.open_quality_run_button.setEnabled(self._latest_quality_run_dir is not None)
         self._record["status"] = status
         self._record["finished_utc"] = _utc_now()
         self._record["exit_code"] = exit_code
@@ -910,6 +1461,8 @@ class BenchmarksPage(QWidget):
                 pass
         if speed_summary and not summary:
             summary = f" {speed_summary}"
+        if quality_summary and not summary:
+            summary = f" {quality_summary}"
         self.status_label.setText(f"{status.replace('_', ' ').capitalize()}.{summary} Run record: {path}")
         if self._activity_finished:
             self._activity_finished(f"Benchmark {status}. Run record saved: {path}{summary}")
@@ -918,6 +1471,10 @@ class BenchmarksPage(QWidget):
         process = self._process
         self._process = None
         self._set_running(False)
+        if self._record.get("kind") == "mc-speed" and self._record.get("mode") == "endpoint":
+            self.refresh_quality_sources()
+        if self._record.get("kind") in {"mc-speed", "mc-quality-score", "fixed-tasks", "mc-fit", "load_fit"}:
+            self.refresh_family_history()
         if process:
             process.deleteLater()
 
@@ -933,6 +1490,7 @@ class BenchmarksPage(QWidget):
     def _set_running(self, running: bool) -> None:
         self.run_speed_button.setEnabled(not running)
         self.run_endpoint_speed_button.setEnabled(not running and self.speed_endpoint_combo.isEnabled())
+        self.run_quality_score_button.setEnabled(not running and self._quality_source_data is not None)
         self.run_quality_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
 
