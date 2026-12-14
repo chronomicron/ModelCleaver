@@ -85,10 +85,47 @@ def _find_exact(snapshot: dict, selection: dict) -> tuple[list[dict], list[dict]
         if not model_path:
             return instances, endpoint_matches
         for instance in snapshot.get("instances", []):
-            if instance.get("runtime") == "llama.cpp" and _same_path(
-                str(instance.get("model_path_candidate") or ""), model_path
-            ):
-                instances.append(instance)
+            if instance.get("runtime") != "llama.cpp":
+                continue
+            loaded_models = [item for item in instance.get("loaded_models", []) if isinstance(item, dict)]
+            reported_paths = [str(item.get("artifact_path")) for item in loaded_models if item.get("artifact_path")]
+            # If the endpoint adapter supplies an artifact path, it must agree with
+            # argv's candidate. Do not let a mismatched served record inherit argv's path.
+            if reported_paths:
+                selected_records = [item for item in loaded_models if item.get("artifact_path") and _same_path(str(item["artifact_path"]), model_path)]
+                if not selected_records:
+                    continue
+            elif not _same_path(str(instance.get("model_path_candidate") or ""), model_path):
+                continue
+            else:
+                selected_records = []
+            selected_model_id = str(selection.get("runtime_id") or selection.get("model_id") or "")
+            if selected_model_id:
+                selected_records = [
+                    item for item in selected_records
+                    if str(item.get("model_id") or item.get("name") or "") == selected_model_id
+                ]
+                if not selected_records:
+                    continue
+            matched = dict(instance)
+            matched["_selected_model_records"] = selected_records
+            matched["_selected_model_ambiguous"] = len(selected_records) > 1
+            instances.append(matched)
+
+    selected_pid = selection.get("pid")
+    selected_endpoint = selection.get("endpoint")
+    if selected_pid is not None:
+        instances = [item for item in instances if item.get("pid") == selected_pid]
+        endpoint_matches = [
+            item for item in endpoint_matches
+            if selected_pid in (item.get("endpoint", {}).get("pids") or [])
+        ]
+    if selected_endpoint:
+        instances = [item for item in instances if any(
+            candidate.get("url") == selected_endpoint
+            for candidate in item.get("endpoint_candidates", []) if isinstance(candidate, dict)
+        )]
+        endpoint_matches = [item for item in endpoint_matches if item.get("endpoint", {}).get("url") == selected_endpoint]
     return instances, endpoint_matches
 
 
@@ -115,11 +152,64 @@ def _runtime_identity(instances: list[dict], endpoints: list[dict], selection: d
         "runtime_version_source": None,
         "runtime_version_confidence": "unknown",
         "endpoint": None,
+        "candidate_endpoints": [],
         "state": "not_confirmed_loaded",
         "source": None,
         "confidence": "unknown",
         "pid_mapping": "unavailable",
+        "identity_status": "unavailable",
     }
+    identity_candidates = len(endpoints) if endpoints else len(instances)
+    if identity_candidates > 1:
+        # Never borrow identity from the first row while placement is collected
+        # from every matching process. The selected artifact remains in `selection`.
+        identity.update({
+            "runtime": "ollama" if selection.get("kind") == "ollama" else "llama.cpp",
+            "model_id": None,
+            "model_path": None,
+            "pid": None,
+            "endpoint": None,
+            "candidate_pids": sorted({
+                pid for pid in (
+                    [item.get("pid") for item in instances]
+                    + [pid for item in endpoints for pid in item.get("endpoint", {}).get("pids", [])]
+                ) if pid is not None
+            }),
+            "candidate_endpoints": sorted({
+                str(item.get("endpoint", {}).get("url")) for item in endpoints
+                if item.get("endpoint", {}).get("url")
+            }),
+            "state": "ambiguous: multiple matching runtime instances/endpoints",
+            "source": "mc-models exact path/model-ID matches",
+            "confidence": "ambiguous",
+            "pid_mapping": "ambiguous",
+            "identity_status": "ambiguous",
+        })
+        return identity
+    if len(instances) == 1 and instances[0].get("_selected_model_ambiguous"):
+        instance = instances[0]
+        identity.update({
+            "runtime": instance.get("runtime"),
+            "pid": instance.get("pid"),
+            "candidate_pids": [instance.get("pid")] if instance.get("pid") is not None else [],
+            "candidate_endpoints": [item.get("url") for item in instance.get("endpoint_candidates", []) if isinstance(item, dict) and item.get("url")],
+            "executable_path": instance.get("executable_path"),
+            "runtime_version": instance.get("runtime_version"),
+            "endpoint": None,
+            "model_id": None,
+            "model_path": None,
+            "candidate_model_ids": [
+                str(item.get("model_id") or item.get("name"))
+                for item in instance.get("_selected_model_records", [])
+                if item.get("model_id") or item.get("name")
+            ],
+            "state": "ambiguous: multiple served model records match the selected path",
+            "source": "llama.cpp /v1/models plus process command-line path candidate",
+            "confidence": "ambiguous",
+            "pid_mapping": instance.get("endpoint_mapping_confidence", "unknown"),
+            "identity_status": "ambiguous model identity within one process",
+        })
+        return identity
     if instances:
         instance = instances[0]
         identity.update({
@@ -137,8 +227,12 @@ def _runtime_identity(instances: list[dict], endpoints: list[dict], selection: d
             "confidence": instance.get("runtime_state_confidence", "unknown"),
             "pid_mapping": instance.get("endpoint_mapping_confidence", "unknown"),
             "candidate_pids": [instance.get("pid")] if instance.get("pid") is not None else [],
+            "candidate_endpoints": [item.get("url") for item in instance.get("endpoint_candidates", []) if isinstance(item, dict) and item.get("url")],
+            "identity_status": "instance-matched" if instance.get("pid") is not None else "instance PID unavailable",
         })
-        loaded = instance.get("loaded_models", [])
+        loaded = instance.get("_selected_model_records")
+        if loaded is None:
+            loaded = instance.get("loaded_models", [])
         if loaded:
             model = loaded[0]
             identity["model_id"] = model.get("model_id") or model.get("name") or identity["model_id"]
@@ -183,6 +277,8 @@ def _runtime_identity(instances: list[dict], endpoints: list[dict], selection: d
             ),
             "pid_mapping": endpoint.get("mapping_confidence", "unknown"),
             "candidate_pids": list(endpoint.get("pids", [])),
+            "candidate_endpoints": [endpoint.get("url")] if endpoint.get("url") else [],
+            "identity_status": "endpoint-reported",
         })
         pids = endpoint.get("pids", [])
         if identity["pid"] is None and len(pids) == 1 and endpoint.get("mapping_confidence") == "high":
@@ -193,7 +289,21 @@ def _runtime_identity(instances: list[dict], endpoints: list[dict], selection: d
     return identity
 
 
-def _model_buffers(instances: list[dict]) -> list[dict]:
+def _gpu_device_provenance(device: Any, gpus: list[dict[str, Any]]) -> dict[str, Any]:
+    """Join CUDA log labels to the inspector's UUID-backed device inventory."""
+    label = str(device or "").upper()
+    if not label.startswith("CUDA") or not label[4:].isdigit():
+        return {"gpu_index": None, "gpu_name": None, "gpu_uuid": None}
+    index = int(label[4:])
+    gpu = next((item for item in gpus if str(item.get("index")) == str(index)), None)
+    return {
+        "gpu_index": index,
+        "gpu_name": gpu.get("name") if gpu else None,
+        "gpu_uuid": gpu.get("uuid") if gpu else None,
+    }
+
+
+def _model_buffers(instances: list[dict], gpus: list[dict[str, Any]] | None = None) -> list[dict]:
     result = []
     for instance in instances:
         for item in (instance.get("placement") or {}).get("model_buffers", []):
@@ -201,17 +311,105 @@ def _model_buffers(instances: list[dict]) -> list[dict]:
                 continue
             result.append({key: item.get(key) for key in (
                 "device", "buffer_kind", "bytes", "share_of_reported_model_buffers", "source", "confidence", "semantics"
-            )})
+            )} | _gpu_device_provenance(item.get("device"), gpus or []) | _instance_provenance(instance))
     return result
 
 
-def _context_buffers(instances: list[dict]) -> tuple[list[dict], list[dict]]:
+def _context_buffers(instances: list[dict], gpus: list[dict[str, Any]] | None = None) -> tuple[list[dict], list[dict]]:
     kv, other = [], []
     for instance in instances:
         for item in (instance.get("placement") or {}).get("context_compute_buffers", []):
             record = {key: item.get(key) for key in ("device", "buffer_kind", "bytes", "source", "confidence", "semantics")}
+            record.update(_gpu_device_provenance(item.get("device"), gpus or []))
+            record.update(_instance_provenance(instance))
             (kv if "kv" in str(item.get("buffer_kind", "")).lower() else other).append(record)
     return kv, other
+
+
+def _instance_provenance(instance: dict[str, Any]) -> dict[str, Any]:
+    """Keep allocation rows attached to the process and path evidence that produced them."""
+    endpoints = [item.get("url") for item in instance.get("endpoint_candidates", []) if isinstance(item, dict)]
+    return {
+        "runtime": instance.get("runtime"),
+        "pid": instance.get("pid"),
+        "endpoint_candidates": endpoints,
+        "endpoint_mapping_confidence": instance.get("endpoint_mapping_confidence", "unknown"),
+        "model_path": instance.get("model_path_candidate"),
+        "model_path_source": instance.get("model_path_source"),
+        "model_path_confidence": instance.get("model_path_confidence", "unknown"),
+        "identity_basis": "process/runtime instance record; path is candidate evidence, not file-content verification",
+    }
+
+
+def _instance_observations(instances: list[dict[str, Any]], selection: dict[str, Any], gpus: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return separate per-process evidence without aggregating across instances."""
+    observations = []
+    for instance in instances:
+        provenance = _instance_provenance(instance)
+        pid_exact = isinstance(instance.get("pid"), int) and instance.get("pid") > 0
+        selected_path = str(selection.get("path") or selection.get("model_path") or "")
+        selected_records = instance.get("_selected_model_records")
+        served_selected_path = selection.get("kind") == "ollama" or (
+            not instance.get("_selected_model_ambiguous") and any(
+            _same_path(str(model.get("artifact_path") or ""), selected_path)
+            for model in (selected_records if selected_records is not None else instance.get("loaded_models", []))
+            if isinstance(model, dict)
+            )
+        )
+        attributable = pid_exact and served_selected_path
+        placement = instance.get("placement") or {}
+        model_buffers = _model_buffers([instance], gpus) if attributable else []
+        kv_buffers, other_buffers = _context_buffers([instance], gpus) if attributable else ([], [])
+        process_memory = []
+        if attributable:
+            for item in (instance.get("gpu_process_memory") or {}).get("devices", []):
+                process_memory.append({
+                    "pid": instance.get("pid"),
+                    "runtime": instance.get("runtime"),
+                    "model_path": instance.get("model_path_candidate"),
+                    "model_path_source": instance.get("model_path_source"),
+                    "model_path_confidence": instance.get("model_path_confidence", "unknown"),
+                    "endpoint_candidates": provenance["endpoint_candidates"],
+                    "endpoint_mapping_confidence": provenance["endpoint_mapping_confidence"],
+                    **{key: item.get(key) for key in (
+                        "gpu_index", "gpu_name", "gpu_uuid", "used_memory_mib", "total_memory_mib",
+                        "capacity_percent", "source", "confidence", "semantics",
+                    )},
+                })
+        observations.append({
+            "instance": {
+                **provenance,
+                "executable_path": instance.get("executable_path"),
+                "runtime_version": instance.get("runtime_version"),
+                "runtime_state": instance.get("runtime_state"),
+                "runtime_state_source": instance.get("runtime_state_source"),
+                "loaded_model_ids": [
+                    str(model.get("model_id") or model.get("name"))
+                    for model in (instance.get("_selected_model_records") or instance.get("loaded_models", []))
+                    if isinstance(model, dict) and (model.get("model_id") or model.get("name"))
+                ],
+            },
+            "identity_status": (
+                "ambiguous: multiple served model records match selected path" if instance.get("_selected_model_ambiguous") else
+                "process-and-served-path scoped" if attributable else
+                "process candidate; selected path not runtime-confirmed" if pid_exact else
+                "unavailable: exact PID missing"
+            ),
+            "placement": {
+                "model_buffers": model_buffers,
+                "kv_buffers": kv_buffers,
+                "other_context_compute_buffers": other_buffers,
+                "process_gpu_memory": process_memory,
+                "status": "reported" if attributable and (model_buffers or kv_buffers or other_buffers or process_memory) else "unavailable",
+                "reason": None if attributable else (
+                    "Multiple served model records match this path; no single model identity is selected." if instance.get("_selected_model_ambiguous") else
+                    "The snapshot did not expose an exact owning PID; allocation attribution is withheld." if not pid_exact
+                    else "The selected GGUF path was not confirmed by the runtime served-model record; process buffers remain candidate evidence only."
+                ),
+                "runtime_placement_status": placement.get("status"),
+            },
+        })
+    return observations
 
 
 def _related_ollama_runners(snapshot: dict[str, Any], endpoint_matches: list[dict]) -> tuple[list[dict], bool]:
@@ -273,7 +471,7 @@ def _load_config(path: Path) -> tuple[dict[str, Any], Path, bytes]:
     selection_fields = {
         "kind", "format", "family", "family_source", "name", "name_source", "variant", "variant_source",
         "revision", "revision_source", "revision_confidence", "runtime_id", "model_id", "path", "model_path",
-        "variant_key", "requested_context", "requested_context_source", "requested_placement",
+        "variant_key", "requested_context", "requested_context_source", "requested_placement", "pid", "endpoint",
     }
     unknown_selection_fields = sorted(set(selection) - selection_fields)
     if unknown_selection_fields:
@@ -288,6 +486,10 @@ def _load_config(path: Path) -> tuple[dict[str, Any], Path, bytes]:
     for field in ("family", "name", "variant", "revision", "runtime_id", "model_id", "path", "model_path"):
         if selection.get(field) is not None and not isinstance(selection[field], str):
             raise ValueError(f"selection.{field} must be a string")
+    if selection.get("pid") is not None and (type(selection["pid"]) is not int or selection["pid"] <= 0):
+        raise ValueError("selection.pid must be a positive process ID")
+    if selection.get("endpoint") is not None and (not isinstance(selection["endpoint"], str) or not selection["endpoint"]):
+        raise ValueError("selection.endpoint must be a non-empty URL string")
     for owner, field in ((selection, "requested_placement"), (config, "requested_placement")):
         values = owner.get(field)
         if values is not None and (not isinstance(values, list) or any(not isinstance(item, dict) for item in values)):
@@ -433,30 +635,54 @@ def evaluate_load_fit(
     supplementary = supplementary or {}
     instances, endpoint_matches = _find_exact(snapshot, selection)
     identity = _runtime_identity(instances, endpoint_matches, selection)
+    ambiguous_instance = (len(endpoint_matches) > 1 if endpoint_matches else len(instances) > 1) or any(
+        item.get("_selected_model_ambiguous") for item in instances
+    )
+    llama_instance_serves_selected_path = (
+        bool(instances) and selection.get("kind") == "ollama"
+        or len(instances) == 1 and not instances[0].get("_selected_model_ambiguous") and any(
+            _same_path(str(model.get("artifact_path") or ""), str(selection.get("path") or selection.get("model_path") or ""))
+            for model in (instances[0].get("_selected_model_records") or instances[0].get("loaded_models", []))
+            if isinstance(model, dict)
+        )
+    )
+    exact_instance = (
+        len(instances) == 1 and not ambiguous_instance and isinstance(instances[0].get("pid"), int)
+        and instances[0].get("pid") > 0 and llama_instance_serves_selected_path
+    )
     evidence_instances = list(instances)
-    placement_instances = list(instances)
+    placement_instances = list(instances) if exact_instance else []
     ollama_process_mapping = "not applicable"
     if selection.get("kind") == "ollama" and endpoint_matches:
-        related, placement_attributable = _related_ollama_runners(snapshot, endpoint_matches)
+        related, placement_attributable = _related_ollama_runners(snapshot, endpoint_matches) if len(endpoint_matches) == 1 else ([], False)
         if related:
             evidence_instances = related
             ollama_process_mapping = "runner-linked" if placement_attributable else "process association uncertain"
-        if placement_attributable:
-            placement_instances = related
+        runners = [item for item in related if item.get("runtime") == "llama.cpp"]
+        placement_instances = runners if placement_attributable else []
+        exact_instance = placement_attributable and len(runners) == 1 and isinstance(runners[0].get("pid"), int)
     now = time.time()
     generated_epoch = snapshot.get("generated_at_epoch")
     age = max(0.0, now - generated_epoch) if isinstance(generated_epoch, (int, float)) else None
 
-    model_buffers = _model_buffers(placement_instances)
-    kv_buffers, other_buffers = _context_buffers(placement_instances)
-    process_vram = []
-    for instance in evidence_instances:
-        for item in (instance.get("gpu_process_memory") or {}).get("devices", []):
-            process_vram.append({key: item.get(key) for key in (
-                "gpu_index", "gpu_name", "used_memory_mib", "total_memory_mib", "capacity_percent", "source", "confidence", "semantics"
-            )})
-    gpu_devices = []
     telemetry = snapshot.get("gpu_telemetry", {})
+    gpu_inventory = telemetry.get("gpus", [])
+    model_buffers = _model_buffers(placement_instances, gpu_inventory)
+    kv_buffers, other_buffers = _context_buffers(placement_instances, gpu_inventory)
+    instance_observations = _instance_observations(
+        placement_instances if selection.get("kind") == "ollama" else evidence_instances, selection, gpu_inventory
+    )
+    process_vram = []
+    for instance in placement_instances:
+        for item in (instance.get("gpu_process_memory") or {}).get("devices", []):
+            process_vram.append({
+                **_instance_provenance(instance), "pid": instance.get("pid"),
+                **{key: item.get(key) for key in (
+                    "gpu_index", "gpu_name", "gpu_uuid", "used_memory_mib", "total_memory_mib",
+                    "capacity_percent", "source", "confidence", "semantics"
+                )},
+            })
+    gpu_devices = []
     for gpu in telemetry.get("gpus", []):
         used = gpu.get("memory_used_mib")
         total = gpu.get("memory_total_mib")
@@ -476,13 +702,13 @@ def evaluate_load_fit(
     confirmed_instances = [instance for instance in instances if selection.get("kind") == "ollama" or any(
         _same_path(str(model.get("artifact_path") or instance.get("model_path_candidate") or ""),
                    str(selection.get("path") or selection.get("model_path") or ""))
-        for model in instance.get("loaded_models", [])
+        for model in (instance.get("_selected_model_records") or instance.get("loaded_models", []))
     )]
     loaded = bool(endpoint_matches or confirmed_instances)
-    runtime_model = endpoint_matches[0]["model"] if endpoint_matches else None
-    if runtime_model is None:
+    runtime_model = endpoint_matches[0]["model"] if len(endpoint_matches) == 1 else None
+    if runtime_model is None and not ambiguous_instance:
         for instance in instances:
-            runtime_model = next((item for item in instance.get("loaded_models", [])
+            runtime_model = next((item for item in (instance.get("_selected_model_records") or instance.get("loaded_models", []))
                                   if str(item.get("model_id") or item.get("name") or "") == str(identity.get("model_id") or "")
                                   or (selection.get("kind") != "ollama" and _same_path(str(item.get("artifact_path") or ""), str(identity.get("model_path") or "")))), None)
             if runtime_model:
@@ -520,11 +746,19 @@ def evaluate_load_fit(
             "semantics": "Aggregate reported runtime allocation; not a per-GPU model-weight split.",
         }
     host_mapped = [item for item in model_buffers if str(item.get("device", "")).upper() in {"CPU_MAPPED", "CPU", "HOST"}]
-    process_rss = [{"pid": item.get("pid"), "rss_bytes": item.get("rss_bytes"),
-                    "source": item.get("field_evidence", {}).get("rss_bytes", {}).get("source", item.get("source")),
-                    "confidence": item.get("field_evidence", {}).get("rss_bytes", {}).get("confidence", "unknown"),
-                    "semantics": "Whole process RSS; not model weights or CPU-executed layers."}
-                   for item in evidence_instances]
+    def rss_record(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "pid": item.get("pid"), "runtime": item.get("runtime"), "rss_bytes": item.get("rss_bytes"),
+            "model_path": item.get("model_path_candidate"), "model_path_source": item.get("model_path_source"),
+            "endpoint_candidates": [candidate.get("url") for candidate in item.get("endpoint_candidates", []) if isinstance(candidate, dict)],
+            "relationship": item.get("instance_relationship"),
+            "source": item.get("field_evidence", {}).get("rss_bytes", {}).get("source", item.get("source")),
+            "confidence": item.get("field_evidence", {}).get("rss_bytes", {}).get("confidence", "unknown"),
+            "semantics": "Whole process RSS; not model weights or CPU-executed layers.",
+        }
+    process_rss = [rss_record(item) for item in placement_instances]
+    placed_pids = {item.get("pid") for item in placement_instances}
+    unattributed_process_rss = [rss_record(item) for item in evidence_instances if item.get("pid") not in placed_pids]
     host_remainders = []
     if runtime_model and runtime_model.get("host_side_remainder_estimate_bytes") is not None:
         host_remainders.append({
@@ -533,7 +767,14 @@ def evaluate_load_fit(
             "semantics": runtime_model.get("host_side_remainder_semantics") or "Estimate only; does not identify CPU execution.",
         })
 
-    if loaded:
+    if ambiguous_instance:
+        fit = {
+            "status": "loaded_instance_ambiguous" if loaded else "instance_ambiguous",
+            "summary": "More than one runtime instance matches this model identity. Per-instance evidence is listed separately; no combined fit or placement claim is made.",
+            "source": "mc-models per-instance PID/path/endpoint correlation",
+            "confidence": "ambiguous",
+        }
+    elif loaded:
         fit = {
             "status": "loaded_observed_partial_fit",
             "summary": "The exact selected variant is reported loaded/responding in this snapshot. Load fit is observed for this configuration; workload stability, context ceiling, and quality are not evaluated.",
@@ -556,7 +797,7 @@ def evaluate_load_fit(
         }
 
     exact_model_id = identity.get("model_id")
-    exact_artifact_path = identity.get("model_path")
+    exact_artifact_path = identity.get("model_path") or selection.get("path") or selection.get("model_path")
     display_variant = selection.get("variant") or selection.get("name")
     if display_variant:
         variant_source = selection.get("variant_source") or selection.get("name_source") or (
@@ -604,8 +845,8 @@ def evaluate_load_fit(
         "artifact_path": {
             "value": exact_artifact_path,
             "canonical_path": _canonical_path(exact_artifact_path),
-            "source": identity.get("model_path_source") or ("CLI selected artifact path" if exact_artifact_path else None),
-            "confidence": "path identity; content revision not established" if exact_artifact_path else "unavailable",
+            "source": identity.get("model_path_source") or ("CLI selected artifact path; runtime instance attribution ambiguous" if exact_artifact_path and ambiguous_instance else "CLI selected artifact path" if exact_artifact_path else None),
+            "confidence": "selected path; runtime instance attribution ambiguous" if exact_artifact_path and ambiguous_instance else "path identity; content revision not established" if exact_artifact_path else "unavailable",
         },
         "revision": {
             "value": revision_value,
@@ -645,10 +886,24 @@ def evaluate_load_fit(
             "result_path": None,
         },
         "selection": {key: selection.get(key) for key in (
-            "family", "family_source", "name", "name_source", "variant", "variant_source", "revision", "revision_source", "kind", "format", "runtime_id", "model_id", "path", "variant_key", "requested_context"
+            "family", "family_source", "name", "name_source", "variant", "variant_source", "revision", "revision_source", "kind", "format", "runtime_id", "model_id", "path", "variant_key", "requested_context", "pid", "endpoint"
         )},
         "model_identity": model_identity,
         "runtime_model": identity,
+        "instance_attribution": {
+            "status": "ambiguous" if ambiguous_instance else "exact_instance" if exact_instance else "unavailable",
+            "selected_pid": selection.get("pid"),
+            "selected_endpoint": selection.get("endpoint"),
+            "matched_instance_count": len(instances),
+            "matched_endpoint_count": len(endpoint_matches),
+            "observations": instance_observations,
+            "reason": (
+                "Multiple matching runtime instances/endpoints; select a PID or endpoint to produce singular placement."
+                if ambiguous_instance else
+                "Exact process identity was not available, so process-specific placement is withheld."
+                if not exact_instance else None
+            ),
+        },
         "load_measurement": duration,
         "context": {
             "requested": {"value": requested_context, "source": selection.get("requested_context_source"), "confidence": "high" if requested_context is not None else "unknown"},
@@ -662,7 +917,8 @@ def evaluate_load_fit(
             "semantics": "Requested/configured launch settings, not proof of runtime placement.",
         },
         "placement": {
-            "exact_model_buffers": {"status": "reported" if model_buffers else "unavailable", "records": model_buffers},
+            "exact_model_buffers": {"status": "reported" if model_buffers else "ambiguous" if ambiguous_instance else "unavailable", "records": model_buffers,
+                                    "reason": "Multiple matching instances; see separate instance observations." if ambiguous_instance else None},
             "placement_estimates": placement_estimates,
             "ollama_aggregate_allocation": ollama_allocation or {"status": "unavailable", "reason": "No matching Ollama /api/ps aggregate was reported."},
             "kv_buffers": {"status": "reported" if kv_buffers else "unavailable", "records": kv_buffers},
@@ -670,7 +926,7 @@ def evaluate_load_fit(
             "host_mapped_model_buffers": {"status": "reported" if host_mapped else "unavailable", "records": host_mapped,
                                            "semantics": "Host-mapped memory is not proof of CPU-executed layers."},
             "process_gpu_memory": {
-                "status": "reported" if process_vram else "unavailable",
+                "status": "reported" if process_vram else "ambiguous" if ambiguous_instance else "unavailable",
                 "records": process_vram,
                 "ollama_runner_mapping": ollama_process_mapping,
                 "semantics": "Whole process allocation. For Ollama, child-runner process memory is included only when process relationships are discoverable; this is not a model-weight-only allocation.",
@@ -683,6 +939,11 @@ def evaluate_load_fit(
             "supplementary_scope": supplementary.get("scope", "unavailable"),
             "process_rss": {"status": "reported" if any(item["rss_bytes"] is not None for item in process_rss) else "unavailable", "records": process_rss,
                             "reason": None if process_rss else "No exact model-to-process RSS attribution was available in this snapshot."},
+            "unattributed_process_rss": {
+                "status": "unattributed" if any(item["rss_bytes"] is not None for item in unattributed_process_rss) else "unavailable",
+                "records": unattributed_process_rss,
+                "reason": "These are related/candidate runtime processes; no exact model-to-process RSS link was established." if unattributed_process_rss else None,
+            },
             "ollama_host_remainder_estimates": {"status": "estimated" if host_remainders else "unavailable", "records": host_remainders},
             "system_memory": supplementary.get("system_memory", {"status": "unavailable", "source": "/proc/meminfo", "reason": "Supplementary host RAM collection was not provided."}),
             "swap": supplementary.get("swap", {"status": "unavailable", "source": "/proc/meminfo", "reason": "Supplementary swap collection was not provided."}),
@@ -749,6 +1010,19 @@ def format_summary(report: dict[str, Any]) -> str:
         lines[-1] += f" · PID {identity['pid']}"
     if identity.get("endpoint"):
         lines[-1] += f" · {identity['endpoint']}"
+    attribution = report.get("instance_attribution", {})
+    attribution_status = attribution.get("status", "unavailable")
+    candidate_pids = identity.get("candidate_pids") or []
+    candidate_endpoints = identity.get("candidate_endpoints") or []
+    candidates = []
+    if candidate_pids:
+        candidates.append("PIDs " + ", ".join(str(pid) for pid in candidate_pids))
+    if candidate_endpoints:
+        candidates.append("endpoints " + ", ".join(str(url) for url in candidate_endpoints))
+    suffix = f" ({'; '.join(candidates)})" if candidates else ""
+    if attribution_status == "ambiguous":
+        suffix += "; inspect per-instance JSON observations"
+    lines.append(f"Runtime instance attribution: {attribution_status}{suffix}")
     duration = report.get("load_measurement", {})
     duration_text = f"{duration['value_seconds']:.2f} s ({duration.get('source')})" if isinstance(duration.get("value_seconds"), (int, float)) else "unavailable"
     lines.append(f"Load duration: {duration_text}")
