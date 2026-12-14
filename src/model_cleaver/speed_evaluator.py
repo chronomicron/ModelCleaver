@@ -200,17 +200,45 @@ def _validate_rows(value: Any) -> list[dict[str, Any]]:
     for index, row in enumerate(value):
         if type(row.get("n_prompt")) is not int or type(row.get("n_gen")) is not int:
             raise ValueError(f"row {index} must include integer n_prompt and n_gen fields")
+        for key in ("model_filename", "model_type"):
+            if row.get(key) is not None and not isinstance(row[key], str):
+                raise ValueError(f"row {index} {key} must be a string when present")
+        for key in ("model_size", "model_n_params"):
+            if key in row and row[key] is not None and (type(row[key]) is not int or row[key] < 0):
+                raise ValueError(f"row {index} {key} must be a non-negative integer when present")
         for key in ("samples_ns", "samples_ts"):
             samples = row.get(key)
             if samples is not None and (not isinstance(samples, list) or any(not isinstance(x, (int, float)) for x in samples)):
                 raise ValueError(f"row {index} {key} must be a numeric array")
+    def identity_value(row: dict[str, Any], field: str) -> Any:
+        value = row.get(field)
+        return value.strip() or None if field in {"model_filename", "model_type"} and isinstance(value, str) else value
+
+    identity_fields = ("model_filename", "model_type", "model_size", "model_n_params")
+    for field in identity_fields:
+        values = [identity_value(row, field) for row in value]
+        present = [item for item in values if item is not None]
+        if present and (len(present) != len(value) or any(item != present[0] for item in present[1:])):
+            raise ValueError(
+                f"mixed or incomplete model identity across llama-bench rows ({field}); "
+                "import one model artifact per report"
+            )
+    filenames = [identity_value(row, "model_filename") for row in value]
+    if filenames and all(isinstance(item, str) for item in filenames):
+        canonical = [str(Path(item).expanduser().resolve(strict=False)) for item in filenames]
+        if any(item != canonical[0] for item in canonical[1:]):
+            raise ValueError("mixed model_filename paths across llama-bench rows; import one model artifact per report")
     return value
 
 
 def _test_type(row: dict[str, Any]) -> str:
-    if row.get("n_prompt", 0) > 0:
+    has_prompt = row.get("n_prompt", 0) > 0
+    has_generation = row.get("n_gen", 0) > 0
+    if has_prompt and has_generation:
+        return "prompt_and_generation"
+    if has_prompt:
         return "prompt_processing"
-    if row.get("n_gen", 0) > 0:
+    if has_generation:
         return "generation"
     if row.get("n_depth", 0) > 0:
         return "depth"
@@ -237,11 +265,22 @@ def _normalize_row(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
     rates_for_mean = row.get("samples_ts") or []
     kind = _test_type(row)
+    hardware = {key: row.get(key) for key in ("cpu_info", "gpu_info", "backends") if key in row}
+    runtime_build = {key: row.get(key) for key in ("build_commit", "build_number") if key in row}
+    model_filename = row.get("model_filename")
+    model_type = row.get("model_type")
+    model_filename = model_filename.strip() or None if isinstance(model_filename, str) else model_filename
+    model_type = model_type.strip() or None if isinstance(model_type, str) else model_type
     return {
         "test_id": f"{kind}-pp{row['n_prompt']}-tg{row['n_gen']}-d{row.get('n_depth', 0)}-{index + 1}",
         "test_type": kind,
         "dimensions": {"prompt_tokens": row["n_prompt"], "generation_tokens": row["n_gen"], "depth_tokens": row.get("n_depth", 0)},
         "settings": {key: row[key] for key in setting_keys if key in row},
+        "environment": {
+            "hardware": hardware,
+            "runtime_build": runtime_build,
+            "source": "this llama-bench JSON row",
+        },
         "samples": samples,
         "summary": {
             "attempted_samples": max(len(times), len(rates)),
@@ -253,9 +292,10 @@ def _normalize_row(row: dict[str, Any], index: int) -> dict[str, Any]:
             "source": "llama-bench JSON row",
         },
         "raw_identity": {
-            "model_filename": row.get("model_filename"),
-            "model_type": row.get("model_type"),
-            "model_size_bytes": row.get("model_size"),
+            "model_filename": model_filename,
+            "model_type": model_type,
+            "runtime_reported_model_size_bytes": row.get("model_size"),
+            "runtime_reported_model_size_source": "llama-bench JSON model_size" if row.get("model_size") is not None else None,
             "parameter_count": row.get("model_n_params"),
             "test_time": row.get("test_time"),
         },
@@ -267,8 +307,38 @@ def normalize_speed_json(
     rows: list[dict[str, Any]], input_path: str, input_hash: str, selection: dict[str, Any],
     config_path: str, config_hash: str, output_path: str,
 ) -> dict[str, Any]:
+    rows = _validate_rows(rows)
     first = rows[0]
-    model_path = first.get("model_filename")
+    raw_model_filename = first.get("model_filename")
+    model_path = raw_model_filename.strip() or None if isinstance(raw_model_filename, str) else raw_model_filename
+    configured_path = selection.get("path")
+    if not model_path and isinstance(configured_path, str) and configured_path.strip():
+        model_path = configured_path.strip()
+    raw_model_type = first.get("model_type")
+    model_type = raw_model_type.strip() or None if isinstance(raw_model_type, str) else raw_model_type
+    hardware_keys = ("cpu_info", "gpu_info", "backends")
+    hardware_common = {
+        key: rows[0].get(key) if all(row.get(key) == rows[0].get(key) for row in rows) else None
+        for key in hardware_keys
+    }
+    runtime_common = {
+        key: rows[0].get(key) if all(row.get(key) == rows[0].get(key) for row in rows) else None
+        for key in ("build_commit", "build_number")
+    }
+    setting_keys = ("n_batch", "n_ubatch", "n_threads", "type_k", "type_v", "n_gpu_layers", "split_mode", "main_gpu", "devices", "tensor_split", "flash_attn")
+    common_settings = {
+        key: rows[0][key] for key in setting_keys
+        if key in rows[0] and all(row.get(key) == rows[0][key] for row in rows)
+    }
+    hardware_status = "common" if all(
+        all(row.get(key) == rows[0].get(key) for row in rows) for key in hardware_keys
+    ) else "varies_by_test"
+    runtime_status = "common" if all(
+        all(row.get(key) == rows[0].get(key) for row in rows) for key in ("build_commit", "build_number")
+    ) else "varies_by_test"
+    settings_status = "common" if all(
+        all(row.get(key) == rows[0].get(key) for row in rows) for key in setting_keys
+    ) else "varies_by_test"
     try:
         evaluator_version = package_version("model-cleaver")
         evaluator_source = "installed model-cleaver distribution metadata"
@@ -292,19 +362,25 @@ def normalize_speed_json(
             "revision": selection.get("revision"),
             "revision_source": "user-provided; not independently verified" if selection.get("revision") else None,
             "artifact_path": model_path,
-            "artifact_size_bytes": first.get("model_size"),
+            "artifact_path_source": "llama-bench JSON model_filename" if model_path and isinstance(raw_model_filename, str) and raw_model_filename.strip() else "user-provided config path; not confirmed by source rows" if model_path else None,
+            "artifact_path_confidence": "reported path; file contents not independently verified" if model_path and isinstance(raw_model_filename, str) and raw_model_filename.strip() else "configured path; row identity unavailable" if model_path else "unavailable",
+            "artifact_size_bytes": None,
+            "runtime_reported_model_size_bytes": first.get("model_size"),
+            "runtime_reported_model_size_source": "llama-bench JSON model_size" if first.get("model_size") is not None else None,
             "parameter_count": first.get("model_n_params"),
-            "model_type": first.get("model_type"),
+            "model_type": model_type,
         },
         "runtime": {
             "name": "llama.cpp llama-bench",
-            "build_commit": first.get("build_commit"),
-            "build_number": first.get("build_number"),
-            "version_source": "llama-bench JSON build fields" if first.get("build_commit") or first.get("build_number") else None,
-            "version_confidence": "reported" if first.get("build_commit") or first.get("build_number") else "unavailable",
+            "build_commit": runtime_common["build_commit"],
+            "build_number": runtime_common["build_number"],
+            "version_source": "common llama-bench JSON build fields" if runtime_status == "common" and (runtime_common["build_commit"] or runtime_common["build_number"]) else "varies by test; see row environment" if runtime_status == "varies_by_test" else None,
+            "version_confidence": "reported" if runtime_status == "common" and (runtime_common["build_commit"] or runtime_common["build_number"]) else "ambiguous" if runtime_status == "varies_by_test" else "unavailable",
+            "build_status": runtime_status,
         },
-        "hardware": {"cpu_info": first.get("cpu_info"), "gpu_info": first.get("gpu_info"), "backends": first.get("backends"), "source": "llama-bench JSON"},
-        "settings": {key: first.get(key) for key in ("n_batch", "n_ubatch", "n_threads", "type_k", "type_v", "n_gpu_layers", "split_mode", "main_gpu", "devices", "tensor_split", "flash_attn") if key in first},
+        "hardware": {**hardware_common, "status": hardware_status, "source": "common llama-bench JSON fields; row-specific values are retained under each test environment"},
+        "settings": common_settings,
+        "settings_status": settings_status,
         "tests": [_normalize_row(row, index) for index, row in enumerate(rows)],
         "response_capture": {
             "status": "unavailable_for_this_source",
