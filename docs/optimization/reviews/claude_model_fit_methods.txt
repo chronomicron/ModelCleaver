@@ -6,7 +6,7 @@ Host-RAM prompt cache and context checkpoints in llama.cpp. Our own server logs 
 Per-tensor block-size fallback during quantization. Our IQ3_S quantize log shows that ffn_down_exps tensors with 1,152 columns are not divisible by 256, so they fell back to IQ4_NL. The catalog's tensor-shape entry should cite this as a concrete case.
 Expert-streaming engines. Magnitude is already in the catalog. Adding flash-moe (Metal, SSD-streamed experts, author-reported throughput) and a few CUDA-oriented expert-streaming repos would make the family more complete.
 Pascal driver and toolkit lifecycle. The catalog needs a clearer record of which CUDA and driver branches still target sm_61. This matters because sources conflict (see Corrections).
-Proposed Markdown for MODEL_FIT_METHODS.md (for review)
+Proposed Markdown for `../catalog/MODEL_FIT_METHODS.md` (for review)
 
 Add under "Runtime placement and memory use":
 
@@ -52,7 +52,7 @@ NVIDIA CUDA 13.1 and 13.5 release notes (driver-branch table; 13.x requires driv
 Corrections to existing entries
 Tensor splitting entry: add that tensor mode needs Flash Attention, cannot use quantized KV, disables auto-fit, is limited to allow-listed architectures, and depends on NCCL. Also note that row is deprecated. Reason: llama.cpp multi-GPU documentation.
 Advanced KV quantization and TurboQuant: TurboQuant is no longer only a paper lead. Its rotation component reportedly exists upstream, while the full cache types remain in forks. Verify this against the llama.cpp commit history before writing it as fact; the upstream claim comes from a third-party README.
-Pascal/CUDA 13 (RELATED_WORK.md and the Pascal entry): the NVIDIA blog and CUDA 13.0 release notes support "no offline compile below CC 7.5." But the CUDA 13.0 notes also drop pre-Turing support in several libraries, and a third-party guide says driver 580 is the last to support Pascal. These sources conflict on how long Pascal keeps working. Our current host driver, 580.178.04, is on the 580 branch, so the practical question is whether the installed toolkit can still target sm_61. Test this, rather than relying on either claim.
+Pascal/CUDA 13 (`../../research/RELATED_WORK.md` and the Pascal entry): the NVIDIA blog and CUDA 13.0 release notes support "no offline compile below CC 7.5." But the CUDA 13.0 notes also drop pre-Turing support in several libraries, and a third-party guide says driver 580 is the last to support Pascal. These sources conflict on how long Pascal keeps working. Our current host driver, 580.178.04, is on the 580 branch, so the practical question is whether the installed toolkit can still target sm_61. Test this, rather than relying on either claim.
 EXL2/EXL3 entry: a secondary article says EXL3 has "no CPU fallback for mixed offload," but the ExLlamaV3 repository describes experimental CPU MoE offloading. Prefer the repository and treat the article as unreliable.
 Looped-architecture entry (Inkling): the GGUF metadata shows loop.count=3, loop.start=6, loop.end=18, and block_count=24. The runtime reports n_layer = 48. Our placement records count "25 layer units," which reflects this runtime count rather than the 24 blocks. Our records should state which unit they use. Whether llama.cpp exposes a runtime loop-count override was not verified.
 Magnitude entry: the repository now documents CUDA VRAM/RAM/SSD tiering and prefetch, so "the Magnitude repository independently documents this design" is accurate. The GTX 1650 and 44 GB model claims remain unverified.

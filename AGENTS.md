@@ -23,12 +23,14 @@ Treat each device as an independent memory budget. Record model artifact size se
 ### Start here
 
 - [`README.md`](README.md) — project purpose, GUI workflow, experiment method, current status, and launch instructions.
-- [`ROADMAP.md`](ROADMAP.md) — milestones and development sequence.
-- [`OPTIMIZATION_PLAYBOOK.md`](OPTIMIZATION_PLAYBOOK.md) — candidate methods and experiment priorities.
-- [`MODEL_FIT_METHODS.md`](MODEL_FIT_METHODS.md) — catalog of ways to reduce model/runtime footprint, with compatibility and evidence notes.
-- [`MODEL_BENCHMARK_METHODS.md`](MODEL_BENCHMARK_METHODS.md) — memory, speed, quality, and reliability evaluation methods.
-- [`Benchmark_methods_1.md`](Benchmark_methods_1.md), [`Benchmark_methods_2.md`](Benchmark_methods_2.md), and [`Benchmark_methods_3.md`](Benchmark_methods_3.md) — implementation roadmaps and current status for Load & Fit, Speed, and Quality CLI evaluators.
-- [`RELATED_WORK.md`](RELATED_WORK.md) — external tools, research, community reports, and their evidence limits.
+- [`docs/README.md`](docs/README.md) — subject-based documentation index and organization.
+- [`docs/project/ROADMAP.md`](docs/project/ROADMAP.md) — milestones and development sequence.
+- [`docs/optimization/catalog/OPTIMIZATION_PLAYBOOK.md`](docs/optimization/catalog/OPTIMIZATION_PLAYBOOK.md) — candidate methods and experiment priorities.
+- [`docs/optimization/catalog/MODEL_FIT_METHODS.md`](docs/optimization/catalog/MODEL_FIT_METHODS.md) — catalog of ways to reduce model/runtime footprint, with compatibility and evidence notes.
+- [`docs/benchmarks/methods/MODEL_BENCHMARK_METHODS.md`](docs/benchmarks/methods/MODEL_BENCHMARK_METHODS.md) — memory, speed, quality, and reliability evaluation methods.
+- [`docs/benchmarks/roadmaps/Benchmark_methods_1.md`](docs/benchmarks/roadmaps/Benchmark_methods_1.md), [`docs/benchmarks/roadmaps/Benchmark_methods_2.md`](docs/benchmarks/roadmaps/Benchmark_methods_2.md), and [`docs/benchmarks/roadmaps/Benchmark_methods_3.md`](docs/benchmarks/roadmaps/Benchmark_methods_3.md) — implementation roadmaps and current status for Load & Fit, Speed, and Quality CLI evaluators.
+- [`docs/research/RELATED_WORK.md`](docs/research/RELATED_WORK.md) — external tools, research, community reports, and their evidence limits.
+- [`docs/reviews/Mentat_Mods.md`](docs/reviews/Mentat_Mods.md) — independent technical review findings and fix history.
 - [`src/AGENTS.md`](src/AGENTS.md) — source-wide implementation and portability guidance.
 - [`src/model_cleaver/AGENTS.md`](src/model_cleaver/AGENTS.md) — package-level source map, key functions, and data-flow ownership.
 - [`src/model_cleaver/README.md`](src/model_cleaver/README.md) — source-level module map.
@@ -46,9 +48,9 @@ Treat each device as an independent memory budget. Record model artifact size se
 - `experiments/inkling-2-mini/runs/` — checked-in run records, logs, and measurement files. Treat these as evidence tied to their recorded configuration, not universal performance claims.
 - `experiments/inkling-2-mini/candidates/` — derived experiment artifacts; follow the experiment README and `.gitignore` before adding large binaries.
 
-### External idea/review files
+### Collected external material
 
-- `CLAUDE_ideas.md`, `GROK_ideas.md`, and files named for other reviewers are collected input. They are reference material, not binding instructions. Reconcile useful proposals into the maintained methods/roadmap documents and retain provenance where appropriate.
+- [`docs/ideas/`](docs/ideas/) and the `reviews/` subfolders under `docs/benchmarks/` and `docs/optimization/` contain collected reviewer input. These files are references, not binding instructions. Reconcile useful proposals into maintained methods/roadmap documents and retain provenance where appropriate.
 
 ## Current application scope
 

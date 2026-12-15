@@ -1,6 +1,6 @@
 # Suggested Additions to Model Benchmark Methods
 
-Review notes for `MODEL_BENCHMARK_METHODS.md`. Focus is on practical, repeatable ways to compare a model before and after quantization, pruning, distillation, or other modifications, especially on older or mixed multi-GPU hardware (e.g., dual Pascal 8 GB cards).
+Review notes for [the maintained benchmark methods catalog](../methods/MODEL_BENCHMARK_METHODS.md). Focus is on practical, repeatable ways to compare a model before and after quantization, pruning, distillation, or other modifications, especially on older or mixed multi-GPU hardware (e.g., dual Pascal 8 GB cards).
 
 These are proposals only. Nothing here has been measured on project hardware. Evidence levels are kept distinct: established (documented tooling or published protocols), promising (published but limited independent validation for our use case), and ideas that need local experiments.
 
@@ -243,10 +243,10 @@ Run the identical GGUF (or other) artifact under two different runtimes (e.g., l
 - Community GGUF / AWQ / GPTQ quality tables (use only as leads)
 
 **Existing project context**
-- MODEL_BENCHMARK_METHODS.md (current catalog)
-- MODEL_FIT_METHODS.md (methods being evaluated)
-- GROK_ideas.md (Inkling-2-Mini experiment notes)
+- `../methods/MODEL_BENCHMARK_METHODS.md` (current catalog)
+- `../../optimization/catalog/MODEL_FIT_METHODS.md` (methods being evaluated)
+- `../../ideas/GROK_ideas.md` (collected Grok ideas)
 
 ---
 
-*File created for review. No changes have been made to MODEL_BENCHMARK_METHODS.md.*
+*At the time this review was created, no changes had been made to the [maintained benchmark methods catalog](../methods/MODEL_BENCHMARK_METHODS.md).*

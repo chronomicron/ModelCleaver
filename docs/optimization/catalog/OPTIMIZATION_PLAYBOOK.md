@@ -87,7 +87,7 @@ llama.cpp's quantizer supports mixed tensor types, target bits-per-weight/size, 
 
 ### Local measurement: Inkling 2 Mini requantization
 
-On 2026-12-04, the local llama.cpp build requantized a separate copy of the existing 17.63 GB `Q4_K_XL` GGUF using `--allow-requantize` and an `IQ3_S` target. The candidate was 12.61 GB (28.5% smaller), with 24 of 744 tensors falling back to IQ4_NL. At 8K context and a matched 512 MiB fit margin, CPU-mapped model buffers fell from 4,601.44 MiB to 189.79 MiB; prompt speed measured 121.41 to 191.39 tokens/sec and generation 20.52 to 25.68 tokens/sec. The five functional checks scored 4/5 on the original and 5/5 on the candidate; this small suite is not a broad quality-retention claim. The original file hash remained unchanged. Full commands, hashes, raw outputs, memory logs, and limitations are in the [Inkling 2 Mini experiment record](experiments/inkling-2-mini/README.md).
+On 2026-12-04, the local llama.cpp build requantized a separate copy of the existing 17.63 GB `Q4_K_XL` GGUF using `--allow-requantize` and an `IQ3_S` target. The candidate was 12.61 GB (28.5% smaller), with 24 of 744 tensors falling back to IQ4_NL. At 8K context and a matched 512 MiB fit margin, CPU-mapped model buffers fell from 4,601.44 MiB to 189.79 MiB; prompt speed measured 121.41 to 191.39 tokens/sec and generation 20.52 to 25.68 tokens/sec. The five functional checks scored 4/5 on the original and 5/5 on the candidate; this small suite is not a broad quality-retention claim. The original file hash remained unchanged. Full commands, hashes, raw outputs, memory logs, and limitations are in the [Inkling 2 Mini experiment record](../../../experiments/inkling-2-mini/README.md).
 
 For Transformers/bitsandbytes, Hugging Face documents NF4, FP4, nested quantization, and 4-bit compute dtype choices in its [quantization guide](https://huggingface.co/docs/transformers/main/quantization). Its current [bitsandbytes installation matrix](https://huggingface.co/docs/bitsandbytes/installation) says NF4/FP4 and 8-bit optimizer/quantization support starts at NVIDIA compute capability 6.0, while LLM.int8() needs 7.5. That minimum does not guarantee a particular wheel contains Pascal kernels: check the wheel's CUDA build targets or build the package for the actual device.
 
@@ -117,7 +117,7 @@ For this project's two Pascal cards, the CUDA 13 versus `sm_61` finding makes th
 
 ## Community recipes to inspect and adapt
 
-These are reported configurations, not validated presets. Keep the original command and source link with any reproduction. The MiniCPM5 run below is documented in the [community tracker](RELATED_WORK.md#community-experiment-tracker) and the author's [post](https://x.com/DogukanUrker/status/2128790762590531681) ([readable profile mirror](https://teapawt.org/DogukanUrker)). It uses one RTX 3060 12 GB, MiniCPM5-15B-A2.5B `Q4_K_M`, and llama.cpp build `b12950`.
+These are reported configurations, not validated presets. Keep the original command and source link with any reproduction. The MiniCPM5 run below is documented in the [community tracker](../../research/RELATED_WORK.md#community-experiment-tracker) and the author's [post](https://x.com/DogukanUrker/status/2128790762590531681) ([readable profile mirror](https://teapawt.org/DogukanUrker)). It uses one RTX 3060 12 GB, MiniCPM5-15B-A2.5B `Q4_K_M`, and llama.cpp build `b12950`.
 
 ### Long context and selective expert offload
 

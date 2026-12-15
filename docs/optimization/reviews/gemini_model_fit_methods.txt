@@ -1,6 +1,6 @@
 # Gemini Model Fit Methods & Research Additions
 
-Proposed additions, unverified research leads, and catalog corrections for **Model Cleaver** (`MODEL_FIT_METHODS.md`).
+Proposed additions, unverified research leads, and catalog corrections for **Model Cleaver** (`../catalog/MODEL_FIT_METHODS.md`).
 
 ---
 
@@ -15,7 +15,7 @@ Proposed additions, unverified research leads, and catalog corrections for **Mod
 
 ---
 
-## Proposed Additions for `MODEL_FIT_METHODS.md`
+## Proposed Additions for `../catalog/MODEL_FIT_METHODS.md`
 
 ### Quick map additions
 

@@ -2,7 +2,7 @@
 
 A running catalog of measurements for deciding whether a model variant is useful on a particular computer. The goal is to compare an unchanged baseline with quantized, reconfigured, or otherwise modified candidates, then show their tradeoffs clearly. No single score captures model fitness: keep the underlying size, placement, speed, quality, and reliability measures visible.
 
-This document complements [Model Fit Methods](MODEL_FIT_METHODS.md), which catalogs ways to change model weights, runtime settings, and placement, and the [Optimization Playbook](OPTIMIZATION_PLAYBOOK.md), which describes the experiment workflow.
+This document complements [Model Fit Methods](../../optimization/catalog/MODEL_FIT_METHODS.md), which catalogs ways to change model weights, runtime settings, and placement, and the [Optimization Playbook](../../optimization/catalog/OPTIMIZATION_PLAYBOOK.md), which describes the experiment workflow.
 
 ## Fitness dimensions
 

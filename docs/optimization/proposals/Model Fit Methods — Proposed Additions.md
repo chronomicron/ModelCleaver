@@ -1,6 +1,6 @@
 # Model Fit Methods — Proposed Additions
 
-Review draft for `MODEL_FIT_METHODS.md`. Compiled 7 December 2026. Nothing here has been run on the two-Pascal-GPU machine; all Pascal statements are either documented by a source or explicitly marked as a projection.
+Review draft for the [maintained Model Fit methods catalog](../catalog/MODEL_FIT_METHODS.md). Compiled 7 December 2026. Nothing here has been run on the two-Pascal-GPU machine; all Pascal statements are either documented by a source or explicitly marked as a projection.
 
 ## How to read the evidence labels
 
@@ -29,7 +29,7 @@ Review draft for `MODEL_FIT_METHODS.md`. Compiled 7 December 2026. Nothing here 
 
 ---
 
-## 2. Proposed Markdown section for `MODEL_FIT_METHODS.md`
+## 2. Proposed Markdown section for the [Model Fit methods catalog](../catalog/MODEL_FIT_METHODS.md)
 
 The items below are written to slot under the catalog's existing headings. Each carries the fields the catalog already uses, plus an evidence label.
 

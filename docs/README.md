@@ -1,0 +1,34 @@
+# Documentation index
+
+The project overview and quick-start instructions remain in the root [README](../README.md). Repository and source-agent instructions stay beside the code they govern: [root handoff](../AGENTS.md), [source guidance](../src/AGENTS.md), and the [package guide](../src/model_cleaver/README.md).
+
+## Project planning
+
+- [Development roadmap](project/ROADMAP.md) — project phases, current implementation state, and planned work.
+
+## Benchmarks
+
+- [Benchmark methods](benchmarks/methods/MODEL_BENCHMARK_METHODS.md) — measurement definitions and evaluation practices for fit, speed, quality, and reliability.
+- [Load & Fit roadmap](benchmarks/roadmaps/Benchmark_methods_1.md), [Speed roadmap](benchmarks/roadmaps/Benchmark_methods_2.md), and [Quality roadmap](benchmarks/roadmaps/Benchmark_methods_3.md) — standalone evaluator contracts, implementation phases, and current gaps.
+- `benchmarks/reviews/` — collected external proposals and reviews of benchmark methodology. These are reference material, not project requirements.
+
+## Model optimization
+
+- [Model Fit methods catalog](optimization/catalog/MODEL_FIT_METHODS.md) — candidate runtime, placement, and model-change methods with evidence labels.
+- [Optimization playbook](optimization/catalog/OPTIMIZATION_PLAYBOOK.md) — experiment design and candidate comparison process.
+- `optimization/proposals/` — draft additions to maintained catalogs.
+- `optimization/reviews/` — collected reviewer notes and proposals, not verified presets.
+
+## Research and collected ideas
+
+- [Related work](research/RELATED_WORK.md) — external tools, papers, community reports, and their evidence limits.
+- `research/papers/` — locally retained papers referenced by the research and methods documents.
+- `ideas/` — collected broad product and engineering notes from external reviewers. Treat as input, not binding instructions.
+
+## Review history
+
+- [Mentat technical review](reviews/Mentat_Mods.md) — findings, completion status, and fix history.
+
+## Experiment records
+
+The first local experiment remains next to its artifacts in [experiments/inkling-2-mini](../experiments/inkling-2-mini/README.md). Other evidence and configuration fixtures remain in their existing `benchmarks/`, `examples/`, and `experiments/` folders; they are data, not maintained overview documents.
