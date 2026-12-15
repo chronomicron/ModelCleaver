@@ -24,9 +24,10 @@ import signal
 import shutil
 import statistics
 import sys
+from threading import Event
 import uuid
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QRunnable, QProcess, QProcessEnvironment, QStandardPaths, QThreadPool, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
@@ -66,6 +67,7 @@ from model_cleaver.quality_evaluator import (
 MAX_QUALITY_SPEED_RESULT_BYTES = 8 * 1024 * 1024
 MAX_QUALITY_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_SPEED_HISTORY_SCAN_DIRS = 100
+MAX_SPEED_RESULT_BYTES = 8 * 1024 * 1024
 VALID_SPEED_RESULT_STATUSES = frozenset({
     "completed", "partial_failed", "preflight_failed", "model_not_ready",
     "identity_changed", "identity_end_unavailable", "running", "interrupted",
@@ -143,6 +145,100 @@ def _read_bounded_json(path: Path, limit: int, label: str) -> tuple[dict, bytes]
     return value, raw
 
 
+def _quality_candidates_from_history(snapshots: list[dict]) -> list[dict]:
+    """Prepare selector rows from already-validated history snapshots.
+
+    Full manifest/source validation still runs when a user selects an entry.
+    This inexpensive filter keeps obviously incomplete captures out of the
+    selector without rescanning the history root or rereading their reports.
+    """
+    candidates: list[dict] = []
+    for snapshot in snapshots:
+        if (
+            snapshot.get("kind") != "Speed"
+            or snapshot.get("status") != "completed"
+            or snapshot.get("wrapper_status") != "completed"
+            or snapshot.get("evaluator_status") != "completed"
+            or snapshot.get("mode") != "endpoint"
+        ):
+            continue
+        report = snapshot.get("report")
+        capture = report.get("response_capture") if isinstance(report, dict) else None
+        rows = capture.get("records") if isinstance(capture, dict) else None
+        if not isinstance(rows, list) or len(rows) != 10 or capture.get("status") != "completed":
+            continue
+        ids: set[str] = set()
+        complete = True
+        for row in rows:
+            if not isinstance(row, dict):
+                complete = False
+                break
+            item_id = row.get("item_id", row.get("id"))
+            answer = row.get("response_text")
+            digest = row.get("response_sha256")
+            if (
+                not isinstance(item_id, str) or not item_id or item_id in ids
+                or row.get("status") != "completed" or row.get("outcome") != "completed"
+                or not isinstance(answer, str) or not answer.strip()
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                or hashlib.sha256(answer.encode("utf-8")).hexdigest() != digest.lower()
+            ):
+                complete = False
+                break
+            ids.add(item_id)
+        if not complete:
+            continue
+        model_id = snapshot.get("model_id")
+        service = snapshot.get("service")
+        result_path = snapshot.get("result_path")
+        record_path = snapshot.get("run_record_path")
+        if not all(isinstance(value, str) and value and value != "Unavailable" for value in (model_id, result_path, record_path)):
+            continue
+        if not isinstance(service, str) or not service or service == "Unavailable":
+            service = "local endpoint"
+        folder = Path(snapshot.get("run_folder", "")).name or "run"
+        candidates.append({
+            "path": result_path,
+            "speed_run_id": snapshot.get("run_id"),
+            "folder_id": folder,
+            "record_path": record_path,
+            "service": service,
+            "model_id": model_id,
+            "label": f"{service} · {model_id} · {folder}",
+        })
+    return candidates
+
+
+class _HistoryRefreshSignals(QObject):
+    completed = Signal(int, object, object, object)
+
+
+class _HistoryRefreshWorker(QRunnable):
+    """Read timeline and Quality choices off the GUI thread from one scan."""
+
+    def __init__(self, generation: int, root: Path, cancel_event: Event) -> None:
+        super().__init__()
+        self.generation = generation
+        self.root = root
+        self.cancel_event = cancel_event
+        self.signals = _HistoryRefreshSignals()
+
+    def run(self) -> None:
+        try:
+            records = managed_run_records(self.root, MAX_SPEED_HISTORY_SCAN_DIRS, self.cancel_event)
+            if self.cancel_event.is_set():
+                self.signals.completed.emit(self.generation, [], [], "cancelled")
+                return
+            snapshots = scan_history(self.root, records=records, cancel_event=self.cancel_event)
+            if self.cancel_event.is_set():
+                self.signals.completed.emit(self.generation, [], [], "cancelled")
+                return
+            candidates = _quality_candidates_from_history(snapshots)
+            self.signals.completed.emit(self.generation, candidates, snapshots, None)
+        except Exception as exc:
+            self.signals.completed.emit(self.generation, [], [], f"{type(exc).__name__}: {exc}")
+
+
 class BenchmarksPage(QWidget):
     """Launches standalone speed and saved-response quality runs from the GUI."""
 
@@ -176,6 +272,11 @@ class BenchmarksPage(QWidget):
         self._quality_source_data: dict | None = None
         self._history_snapshots: list[dict] = []
         self._selected_history_snapshot: dict | None = None
+        self._history_refresh_generation = 0
+        self._history_cancel_event: Event | None = None
+        self._history_workers: dict[int, _HistoryRefreshWorker] = {}
+        self._history_preferred_family_key = ""
+        self._history_preferred_quality_path = ""
         self._activity_label = ""
         self._stop_requested = False
         self._cancel_disposition: str | None = None
@@ -354,8 +455,8 @@ class BenchmarksPage(QWidget):
         self.history_note.setWordWrap(True)
         history_layout.addWidget(self.history_note)
         self.history_tree = QTreeWidget()
-        self.history_tree.setColumnCount(7)
-        self.history_tree.setHeaderLabels(["Timestamp", "Type", "Model / variant", "Artifact / size", "Parameters / quant", "Status", "Headline metric"])
+        self.history_tree.setColumnCount(9)
+        self.history_tree.setHeaderLabels(["Timestamp", "Type", "Model / variant", "Artifact / size", "Parameters", "Format", "Quantization", "Status", "Headline metric"])
         self.history_tree.setAlternatingRowColors(True)
         self.history_tree.setRootIsDecorated(False)
         self.history_tree.setMinimumHeight(180)
@@ -425,8 +526,7 @@ class BenchmarksPage(QWidget):
 
         self.refresh_models()
         self._refresh_speed_endpoint_choices([])
-        self.refresh_quality_sources()
-        self.refresh_family_history()
+        self.refresh_benchmark_history()
         self._set_running(False)
         scroll_area.setWidget(content)
         outer_layout.addWidget(scroll_area)
@@ -902,7 +1002,7 @@ class BenchmarksPage(QWidget):
     def _validated_speed_result(self) -> dict:
         if self._speed_result_path is None or self._speed_config_path is None:
             raise ValueError("mc-speed run paths were not recorded")
-        result = json.loads(self._speed_result_path.read_text(encoding="utf-8"))
+        result, _raw_result = _read_bounded_json(self._speed_result_path, MAX_SPEED_RESULT_BYTES, "mc-speed result")
         expected_schema = {"name": "model_cleaver.speed_result", "version": 1}
         if not isinstance(result, dict) or result.get("result_schema") != expected_schema or result.get("schema_version") != 1:
             raise ValueError("result schema/version is missing or unsupported")
@@ -1004,41 +1104,46 @@ class BenchmarksPage(QWidget):
             raise ValueError("history wrapper/result binding failed: " + "; ".join(issues))
 
     def refresh_quality_sources(self) -> None:
-        """List recent completed endpoint pilot reports without walking outside run folders."""
+        """Refresh both history views through the shared background scan."""
+        self.refresh_benchmark_history()
+
+    def refresh_benchmark_history(self) -> None:
+        """Start one cancellable background scan for both history selectors."""
         previous = self.quality_source_combo.currentData()
-        preferred = previous.get("path") if isinstance(previous, dict) else self._preferred_quality_speed_path
+        self._history_preferred_quality_path = previous.get("path") if isinstance(previous, dict) else self._preferred_quality_speed_path
+        selected_key = self.history_family_combo.currentData()
+        self._history_preferred_family_key = selected_key if isinstance(selected_key, str) else ""
+        if self._history_cancel_event is not None:
+            self._history_cancel_event.set()
+        self._history_refresh_generation += 1
+        generation = self._history_refresh_generation
+        cancel_event = Event()
+        self._history_cancel_event = cancel_event
+        worker = _HistoryRefreshWorker(generation, self._benchmark_history_root(), cancel_event)
+        worker.signals.completed.connect(self._history_refresh_finished)
+        self._history_workers[generation] = worker
+        self.history_note.setText("Scanning managed benchmark history in the background…")
+        self.quality_source_label.setText("Scanning saved endpoint pilots in the background…")
+        QThreadPool.globalInstance().start(worker)
+
+    def _history_refresh_finished(self, generation: int, candidates, snapshots, error) -> None:
+        self._history_workers.pop(generation, None)
+        if generation != self._history_refresh_generation:
+            return
+        self._history_cancel_event = None
+        if error == "cancelled":
+            return
+        if error:
+            self.history_note.setText(f"History refresh failed: {error}")
+            self.quality_source_label.setText(f"Saved-response source refresh failed: {error}")
+            return
+        self._apply_quality_sources(candidates)
+        self._apply_family_history(snapshots)
+
+    def _apply_quality_sources(self, candidates: list[dict]) -> None:
+        preferred = self._history_preferred_quality_path
         self.quality_source_combo.blockSignals(True)
         self.quality_source_combo.clear()
-        candidates: list[dict] = []
-        for folder, record_path, record in managed_run_records(self._benchmark_history_root(), MAX_SPEED_HISTORY_SCAN_DIRS):
-            try:
-                if (
-                    record.get("kind") != "mc-speed"
-                    or record.get("mode") != "endpoint"
-                    or record.get("status") != "completed"
-                    or record.get("cli_status") != "completed"
-                ):
-                    continue
-                result_path = managed_regular_file(folder, record.get("result_path"), MAX_QUALITY_SPEED_RESULT_BYTES)
-                if result_path is None:
-                    continue
-                source = self._load_verified_speed_source(result_path, record.get("cli_run_id"))
-                issues = validate_run_report_binding(record, source["speed"], result_path)
-                if issues:
-                    continue
-            except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError, KeyError):
-                continue
-            model_id = record.get("model_id") or "model identity unavailable"
-            service = record.get("service") or "local endpoint"
-            candidates.append({
-                "path": str(result_path),
-                "speed_run_id": record.get("cli_run_id"),
-                "folder_id": record.get("run_id", folder.name),
-                "record_path": str(record_path),
-                "service": service,
-                "model_id": model_id,
-                "label": f"{service} · {model_id} · {folder.name}",
-            })
         for candidate in candidates:
             self.quality_source_combo.addItem(candidate["label"], candidate)
         self.quality_source_combo.blockSignals(False)
@@ -1052,7 +1157,9 @@ class BenchmarksPage(QWidget):
         self.quality_source_combo.setEnabled(True)
         target = preferred
         selected_index = next((i for i in range(self.quality_source_combo.count()) if self.quality_source_combo.itemData(i, Qt.ItemDataRole.UserRole).get("path") == target), 0) if target else 0
+        self.quality_source_combo.blockSignals(True)
         self.quality_source_combo.setCurrentIndex(selected_index)
+        self.quality_source_combo.blockSignals(False)
         self._show_quality_source(selected_index)
 
     def _load_verified_speed_source(self, result_path: Path, expected_run_id: str | None = None) -> dict:
@@ -1414,9 +1521,12 @@ class BenchmarksPage(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._latest_quality_run_dir)))
 
     def refresh_family_history(self) -> None:
-        """Refresh the bounded, read-only history index under app benchmark data."""
-        selected_key = self.history_family_combo.currentData()
-        self._history_snapshots = scan_history(self._benchmark_history_root())
+        """Refresh both timeline and saved-response choices using one scan."""
+        self.refresh_benchmark_history()
+
+    def _apply_family_history(self, snapshots: list[dict]) -> None:
+        selected_key = self._history_preferred_family_key
+        self._history_snapshots = snapshots
         groups: dict[str, tuple[str, int]] = {}
         for snapshot in self._history_snapshots:
             key = snapshot["group_key"]
@@ -1431,7 +1541,7 @@ class BenchmarksPage(QWidget):
         restored = next((index for index in range(self.history_family_combo.count()) if self.history_family_combo.itemData(index) == selected_key), 0)
         self.history_family_combo.setCurrentIndex(restored)
         self.history_note.setText(
-            f"Showing {len(self._history_snapshots)} saved snapshot(s) from the local benchmark history. Runs group by an exact saved family label; when absent, only identical runtime IDs, artifact paths, or digests are linked. Chronological order does not establish ancestry; missing metadata stays unavailable."
+            f"Showing {len(self._history_snapshots)} saved snapshot(s). Groups use exact saved family labels; without one, only a verified artifact SHA-256 links runs. Mutable names, paths, and runtime tags do not pair snapshots. Chronological order does not establish ancestry."
             if self._history_snapshots else
             "No recognized benchmark snapshots are recorded in the local benchmark history yet. CLI reports outside a Model Cleaver run folder are not scanned."
         )
@@ -1448,20 +1558,26 @@ class BenchmarksPage(QWidget):
             artifact_path = snapshot.get("artifact_path")
             artifact = Path(artifact_path).name if artifact_path else ("Runtime-managed" if snapshot.get("runtime_model_id") else "Unavailable")
             name = snapshot.get("model_name", "Unavailable")
+            display_name = snapshot.get("display_name", "Unavailable")
             variant = snapshot.get("variant", "Variant unavailable")
-            model_variant = variant if name in {"Unavailable", variant} else f"{name} · {variant}"
+            model_label = name if name != "Unavailable" else display_name
+            model_variant = variant if model_label in {"Unavailable", variant} else f"{model_label} · {variant}"
             parameter_count = snapshot.get("parameter_count")
             quantization = snapshot.get("quantization")
-            parameter_quant = " · ".join(str(value) for value in (parameter_count, quantization) if value is not None) or "Unavailable"
+            container_format = snapshot.get("container_format")
             row = QTreeWidgetItem([
                 snapshot.get("timestamp", "Unavailable"), snapshot.get("kind", "Unavailable"),
-                model_variant, f"{artifact} · {size_text}", parameter_quant,
+                model_variant, f"{artifact} · {size_text}",
+                str(parameter_count) if parameter_count is not None else "Unavailable",
+                container_format or "Unavailable", quantization or "Unavailable",
                 snapshot.get("status", "Unavailable"), snapshot.get("headline", "Unavailable"),
             ])
             row.setData(0, Qt.ItemDataRole.UserRole, snapshot)
-            row.setToolTip(2, f"Model name: {name}\nVariant: {variant}\nFamily: {snapshot.get('family') or 'Unknown'}")
+            row.setToolTip(2, f"Model name: {name}\nDisplay name: {snapshot.get('display_name', 'Unavailable')}\nVariant: {variant}\nFamily: {snapshot.get('family') or 'Unknown'}\nGrouping basis: {snapshot.get('family_source', 'Unavailable')}")
             row.setToolTip(3, snapshot.get("artifact_path") or "Artifact path unavailable")
-            row.setToolTip(4, f"Parameter count: {parameter_count if parameter_count is not None else 'Unavailable'}\nQuantization/format: {quantization or 'Unavailable'}")
+            row.setToolTip(4, f"Parameter count: {parameter_count if parameter_count is not None else 'Unavailable'}")
+            row.setToolTip(5, f"Container format: {container_format or 'Unavailable'}\nSource: {snapshot.get('container_format_source', 'Unavailable')}")
+            row.setToolTip(6, f"Weight quantization: {quantization or 'Unavailable'}")
             self.history_tree.addTopLevelItem(row)
         for column in range(self.history_tree.columnCount()):
             self.history_tree.resizeColumnToContents(column)
@@ -1690,10 +1806,11 @@ class BenchmarksPage(QWidget):
         process = self._process
         self._process = None
         self._set_running(False)
-        if self._record.get("kind") == "mc-speed" and self._record.get("mode") == "endpoint":
-            self.refresh_quality_sources()
-        if self._record.get("kind") in {"mc-speed", "mc-quality-score", "fixed-tasks", "mc-fit", "load_fit"}:
-            self.refresh_family_history()
+        if (
+            (self._record.get("kind") == "mc-speed" and self._record.get("mode") == "endpoint")
+            or self._record.get("kind") in {"mc-speed", "mc-quality-score", "fixed-tasks", "mc-fit", "load_fit"}
+        ):
+            self.refresh_benchmark_history()
         if process:
             process.deleteLater()
         self._cancel_disposition = None
@@ -1732,4 +1849,6 @@ class BenchmarksPage(QWidget):
 
     def stop_on_close(self) -> None:
         self._stop_cpu_thermal_monitor()
+        if self._history_cancel_event is not None:
+            self._history_cancel_event.set()
         self._cancel_process("interrupted_by_app_close", wait_for_finish=True)

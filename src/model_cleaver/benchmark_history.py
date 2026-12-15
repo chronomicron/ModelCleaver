@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from statistics import fmean
 import stat
+from threading import Event
 from typing import Any
 
 
@@ -135,6 +136,7 @@ def managed_regular_file(folder: str | Path, value: Any, max_bytes: int) -> Path
 
 def managed_run_records(
     root: str | Path, max_directories: int = MAX_RUN_DIRECTORIES,
+    cancel_event: Event | None = None,
 ) -> list[tuple[Path, Path, dict[str, Any]]]:
     """Read bounded wrapper records from real immediate children of ``root``.
 
@@ -152,6 +154,8 @@ def managed_run_records(
     folders: list[Path] = []
     try:
         for entry in canonical_root.iterdir():
+            if cancel_event is not None and cancel_event.is_set():
+                return []
             try:
                 mode = entry.lstat().st_mode
                 if not stat.S_ISDIR(mode):
@@ -164,9 +168,13 @@ def managed_run_records(
                 continue
     except OSError:
         return []
+    if cancel_event is not None and cancel_event.is_set():
+        return []
     folders = heapq.nlargest(limit, folders, key=lambda path: path.name)
     records: list[tuple[Path, Path, dict[str, Any]]] = []
     for folder in folders:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         try:
             record_path = managed_regular_file(folder, "run.json", MAX_RUN_RECORD_BYTES)
             if record_path is None:
@@ -448,10 +456,12 @@ def _identity(run: dict[str, Any], report: dict[str, Any] | None, kind: str) -> 
     source_selection = _dict(run.get("source_selection")) or _dict(speed_ref.get("selection"))
     lineage = _dict(run.get("lineage")) or _dict(report.get("lineage"))
 
-    family = _nonempty(
-        selection.get("family"), family_obj.get("value"), source_selection.get("family"),
-        run.get("family"),
-    )
+    family_values = [value for value in (
+        selection.get("family"), family_obj.get("value"), source_selection.get("family"), run.get("family"),
+    ) if isinstance(value, str) and value.strip()]
+    family_keys = {value.strip().casefold() for value in family_values}
+    family = family_values[0].strip() if family_values else None
+    family_conflict = len(family_keys) > 1
     runtime_model_id = _nonempty(
         selection.get("runtime_model_id"), runtime_model_obj.get("value"),
         source_selection.get("runtime_model_id"), run.get("server_model_id"),
@@ -462,7 +472,7 @@ def _identity(run: dict[str, Any], report: dict[str, Any] | None, kind: str) -> 
         artifact_obj.get("value"), _dict(run.get("selection")).get("path"),
     )
     variant = _nonempty(
-        selection.get("variant"), selection.get("name"),
+        selection.get("variant"),
         _dict(model_identity.get("variant")).get("value"), source_selection.get("variant"),
         run.get("server_model_label"), runtime_model_id,
     )
@@ -474,10 +484,8 @@ def _identity(run: dict[str, Any], report: dict[str, Any] | None, kind: str) -> 
     digest_confidence = _nonempty(digest_obj.get("confidence"), digest_obj.get("verification")) or "Unavailable"
     artifact_path_source = _nonempty(artifact_obj.get("source"), selection.get("artifact_path_source"), "saved selection path" if selection.get("artifact_path") or selection.get("path") else "run record model path" if _dict(run.get("model")).get("path") else None) or "Unavailable"
     revision_obj = _dict(model_identity.get("revision"))
-    model_name = _nonempty(
-        selection.get("model_name"), _dict(model_identity.get("model_name")).get("value"),
-        selection.get("family"), family_obj.get("value"), selection.get("name"),
-    )
+    model_name = _nonempty(selection.get("model_name"), _dict(model_identity.get("model_name")).get("value"))
+    display_name = _nonempty(selection.get("name"), _dict(model_identity.get("name")).get("value"))
     artifact_size_bytes = next((value for value in (
         selection.get("artifact_size_bytes"), selection.get("file_size_bytes"), _dict(report.get("model")).get("file_size_bytes"), _dict(run.get("model")).get("file_size_bytes"),
     ) if type(value) is int and value >= 0), None)
@@ -491,52 +499,57 @@ def _identity(run: dict[str, Any], report: dict[str, Any] | None, kind: str) -> 
     parameter_count = next((value for value in (
         selection.get("parameter_count"), _dict(report.get("model")).get("parameter_count"),
     ) if value is not None), None)
-    quantization = _nonempty(selection.get("quantization"), selection.get("quantization_level"), selection.get("format"), selection.get("model_type"))
+    container_format = _nonempty(
+        selection.get("container_format"), _dict(model_identity.get("container_format")).get("value"),
+        selection.get("format"),
+    )
+    quantization = _nonempty(
+        selection.get("quantization"), selection.get("quantization_level"),
+        _dict(model_identity.get("quantization")).get("value"), selection.get("model_type"),
+    )
     identity_sources = {
-        "model_name": _nonempty(selection.get("model_name_source"), selection.get("name_source"), "saved family/model-name field" if model_name else None) or "Unavailable",
+        "model_name": _nonempty(selection.get("model_name_source"), _dict(model_identity.get("model_name")).get("source"), "saved model-name field" if model_name else None) or "Unavailable",
         "artifact_size": artifact_size_source,
         "parameter_count": "saved result metadata: selection/model parameter field" if parameter_count is not None else "Unavailable",
         "quantization": _nonempty(selection.get("quantization_source"), selection.get("format_source"), "saved result model_type/format field" if selection.get("model_type") and quantization == selection.get("model_type") else "saved selection metadata" if quantization else None) or "Unavailable",
     }
 
-    explicit_family = family
-    if family and model_name and family.casefold() != model_name.casefold():
-        # Two saved identity labels disagree. Do not silently fold this report
-        # into either family; retain only exact-variant linkage for this record.
+    if family_conflict:
+        # Multiple independent saved family fields disagree. Preserve both in
+        # the displayed selection details but do not group them together.
         family = None
-        family_conflict = True
-    else:
-        family_conflict = False
     if family:
         group_key = f"family:{family}"
         family_label = family
         grouping = _nonempty(family_obj.get("source"), selection.get("family_source"), "saved base-model/family label")
     else:
-        # An unknown family can still repeat the exact same runtime ID, path, or
-        # digest across reports. A display label alone is too weak to link runs.
-        if digest:
-            exact = ("digest", digest)
-        elif artifact_path:
-            exact = ("artifact-path", str(Path(artifact_path).expanduser().resolve(strict=False)))
-        elif runtime_model_id:
-            exact = ("runtime-id", runtime_model_id)
+        # Mutable runtime tags/paths and display names are useful labels, not
+        # stable artifact identities. Without an explicit family, only a
+        # verified artifact digest can link separate snapshots.
+        digest_verified = (
+            isinstance(digest, str)
+            and len(digest) == 64
+            and all(char in "0123456789abcdefABCDEF" for char in digest)
+            and "verified" in digest_confidence.casefold()
+        )
+        unique_run = str(run.get("run_id") or run.get("cli_run_id") or "unidentified")
+        if digest_verified:
+            group_key = f"artifact-sha256:{digest.lower()}"
+            identity_label = f"verified artifact SHA-256 {digest[:12]}…"
+            grouping = "verified artifact SHA-256; exact artifact identity, not family ancestry"
         else:
-            exact = ("run", str(run.get("run_id") or "unidentified"))
-        group_key = f"unlinked:{exact[0]}:{exact[1]}"
-        identity_label = runtime_model_id or artifact_path or digest or str(run.get("run_id") or "unidentified snapshot")
+            group_key = f"unlinked-run:{unique_run}"
+            identity_label = runtime_model_id or artifact_path or unique_run
+            grouping = "unlinked run; no explicit family or verified artifact digest"
         if family_conflict:
-            family_label = f"Conflicting saved family/model labels · {explicit_family} / {model_name} · exact identity: {identity_label}"
-            grouping = "conflicting saved family and model-name metadata; linked by exact identity only"
-        elif model_name:
-            # Model names in run results are preserved verbatim as family tags;
-            # no token/substring matching is used to connect different labels.
-            family = model_name
-            group_key = f"saved-model-name:{model_name}"
-            family_label = model_name
-            grouping = _nonempty(selection.get("model_name_source"), selection.get("name_source"), "exact saved model name used as family tag")
+            conflicting_labels = " / ".join(dict.fromkeys(value.strip() for value in family_values))
+            family_label = f"Conflicting saved family labels · {conflicting_labels} · {identity_label} · run {unique_run[:8]}"
+            group_key = f"unlinked-conflict:{unique_run}"
+            grouping = "conflicting saved family fields; no cross-run pairing"
+        elif digest_verified:
+            family_label = f"Verified artifact · SHA-256 {digest[:12]}… · exact artifact, not a family"
         else:
-            family_label = f"Unknown family · exact identity: {identity_label}"
-            grouping = "exact saved identity only; family relationship unavailable"
+            family_label = f"Unlinked · {display_name + ' · ' if display_name else ''}{identity_label} · run {unique_run[:8]}"
 
     return {
         "family": family,
@@ -546,9 +559,16 @@ def _identity(run: dict[str, Any], report: dict[str, Any] | None, kind: str) -> 
         "variant": variant or "Variant unavailable",
         "variant_source": _nonempty(selection.get("variant_source"), _dict(model_identity.get("variant")).get("source"), "exact runtime ID" if runtime_model_id and variant == runtime_model_id else "basename from exact artifact path" if artifact_path and variant == Path(artifact_path).name else "saved variant label" if variant else None) or "Unavailable",
         "model_name": model_name or "Unavailable",
+        "display_name": display_name or "Unavailable",
         "artifact_size_bytes": artifact_size_bytes,
         "parameter_count": parameter_count,
         "quantization": quantization,
+        "container_format": container_format,
+        "container_format_source": _nonempty(
+            selection.get("container_format_source"), _dict(model_identity.get("container_format")).get("source"),
+            selection.get("format_source") if container_format else None,
+            "saved explicit container format" if container_format else None,
+        ) or "Unavailable",
         "identity_sources": identity_sources,
         "runtime_model_id": runtime_model_id,
         "artifact_path": artifact_path,
@@ -622,6 +642,19 @@ def _headline(kind: str, report: dict[str, Any] | None) -> str:
         return "Quality metrics unavailable"
 
     tests = report.get("tests")
+    execution = _dict(report.get("execution"))
+    if execution.get("mode") == "endpoint":
+        completed = [item for item in tests if isinstance(item, dict) and item.get("test_type") == "pilot_request"] if isinstance(tests, list) else []
+        def endpoint_value(item: dict[str, Any], key: str) -> Any:
+            return _dict(item.get("summary")).get(key)
+        prefill = [endpoint_value(item, "prompt_tokens_per_second") for item in completed]
+        decode = [endpoint_value(item, "decode_tokens_per_second") for item in completed]
+        first_content = [endpoint_value(item, "time_to_first_content_seconds") for item in completed]
+        end_to_end = [endpoint_value(item, "client_end_to_end_seconds") for item in completed]
+        return (
+            f"Endpoint · runtime prefill {_mean_text(prefill, 'tok/s')} · runtime decode {_mean_text(decode, 'tok/s')} · "
+            f"first content {_mean_text(first_content, 's')} · client end-to-end {_mean_text(end_to_end, 's')}"
+        )
     if isinstance(tests, list):
         prompt = next((item for item in tests if isinstance(item, dict) and item.get("test_type") == "prompt_processing"), {})
         generation = next((item for item in tests if isinstance(item, dict) and item.get("test_type") == "generation"), {})
@@ -727,6 +760,10 @@ def _snapshot(
         "evaluator_status": evaluator_status,
         "wrapper_error": _nonempty(run.get("error")) or "Unavailable",
         "run_id": run_uuid,
+        "mode": _nonempty(run.get("mode"), _dict(_dict(trusted_report).get("execution")).get("mode")) or "Unavailable",
+        "service": _nonempty(run.get("service"), _dict(_dict(trusted_report).get("runtime")).get("name")) or "Unavailable",
+        "endpoint": _nonempty(run.get("endpoint"), _dict(_dict(trusted_report).get("runtime")).get("endpoint")) or "Unavailable",
+        "model_id": _nonempty(run.get("model_id"), _dict(_dict(trusted_report).get("selection")).get("runtime_model_id")) or "Unavailable",
         "run_folder": str(folder.resolve()),
         "run_record_path": str(record_path.resolve()),
         "result_path": result_path_text,
@@ -746,11 +783,18 @@ def _snapshot(
     }, read_tracker[0] if read_tracker is not None else report_bytes_read
 
 
-def scan_history(root: str | Path, max_directories: int = MAX_RUN_DIRECTORIES) -> list[dict[str, Any]]:
+def scan_history(
+    root: str | Path, max_directories: int = MAX_RUN_DIRECTORIES,
+    records: list[tuple[Path, Path, dict[str, Any]]] | None = None,
+    cancel_event: Event | None = None,
+) -> list[dict[str, Any]]:
     """Read newest direct run folders under ``root``, capped to ``max_directories``."""
     snapshots: list[dict[str, Any]] = []
     remaining_bytes = MAX_TOTAL_REPORT_BYTES
-    for folder, record_path, run in managed_run_records(root, max_directories):
+    source_records = records if records is not None else managed_run_records(root, max_directories, cancel_event)
+    for folder, record_path, run in source_records:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         report_read = [0]
         try:
             snapshot, bytes_read = _snapshot(folder, record_path, run, remaining_bytes, report_read)
@@ -785,9 +829,11 @@ def format_snapshot_details(snapshot: dict[str, Any]) -> str:
         f"Variant label: {snapshot.get('variant', 'Unavailable')}",
         f"Variant label source: {snapshot.get('variant_source', 'Unavailable')}",
         f"Model name: {snapshot.get('model_name', 'Unavailable')} · source: {_dict(snapshot.get('identity_sources')).get('model_name', 'Unavailable')}",
+        f"Display name: {snapshot.get('display_name', 'Unavailable')}",
         f"Artifact/file size: {snapshot.get('artifact_size_bytes') if snapshot.get('artifact_size_bytes') is not None else 'Unavailable'} bytes · source: {_dict(snapshot.get('identity_sources')).get('artifact_size', 'Unavailable')}",
         f"Parameter count: {snapshot.get('parameter_count') if snapshot.get('parameter_count') is not None else 'Unavailable'} · source: {_dict(snapshot.get('identity_sources')).get('parameter_count', 'Unavailable')}",
-        f"Quantization/format: {snapshot.get('quantization') or 'Unavailable'} · source: {_dict(snapshot.get('identity_sources')).get('quantization', 'Unavailable')}",
+        f"Container format: {snapshot.get('container_format') or 'Unavailable'} · source: {snapshot.get('container_format_source', 'Unavailable')}",
+        f"Weight quantization: {snapshot.get('quantization') or 'Unavailable'} · source: {_dict(snapshot.get('identity_sources')).get('quantization', 'Unavailable')}",
         f"Exact runtime model ID: {snapshot.get('runtime_model_id') or 'Unavailable'}",
         f"Artifact path: {snapshot.get('artifact_path') or 'Unavailable'} · source: {snapshot.get('artifact_path_source', 'Unavailable')}",
         f"Artifact digest: {snapshot.get('artifact_digest') or 'Unavailable'} · source: {snapshot.get('artifact_digest_source', 'Unavailable')} · confidence/verification: {snapshot.get('artifact_digest_confidence', 'Unavailable')}",
