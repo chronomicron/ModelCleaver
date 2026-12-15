@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from model_cleaver.profile import AppProfile
-from model_cleaver.model_inspector import collect_snapshot
+from model_cleaver.tools.inventory.model_inspector import collect_snapshot
 from model_cleaver.runtime_controller import RuntimeController
 
 

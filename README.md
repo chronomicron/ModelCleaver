@@ -84,7 +84,7 @@ Changes to model weights are recorded separately from runtime-only changes. Full
 
 ## Planned milestones
 
-See the [documentation index](docs/README.md) for the organized guides. Key documents include the [development roadmap](docs/project/ROADMAP.md), [Load & Fit](docs/benchmarks/roadmaps/Benchmark_methods_1.md), [Speed](docs/benchmarks/roadmaps/Benchmark_methods_2.md), and [Quality](docs/benchmarks/roadmaps/Benchmark_methods_3.md) implementation roadmaps, the [optimization playbook](docs/optimization/catalog/OPTIMIZATION_PLAYBOOK.md), and [related work](docs/research/RELATED_WORK.md).
+See the [documentation index](docs/README.md) for the organized guides. Key documents include the [development roadmap](docs/project/ROADMAP.md), [Load & Fit](docs/benchmarks/roadmaps/Benchmark_methods_1.md), [Speed](docs/benchmarks/roadmaps/Benchmark_methods_2.md), and [Quality](docs/benchmarks/roadmaps/Benchmark_methods_3.md) implementation roadmaps; the [Model Fit roadmap overview](docs/optimization/roadmaps/MODEL_FIT_ROADMAP.md) and proposed [runtime placement](docs/optimization/roadmaps/RUNTIME_PLACEMENT_ROADMAP.md), [KV cache and working memory](docs/optimization/roadmaps/KV_CACHE_ROADMAP.md), [weight representation](docs/optimization/roadmaps/WEIGHT_REPRESENTATION_ROADMAP.md), and [structural or capability changes](docs/optimization/roadmaps/STRUCTURAL_CHANGES_ROADMAP.md) plans; the [optimization playbook](docs/optimization/catalog/OPTIMIZATION_PLAYBOOK.md); and [related work](docs/research/RELATED_WORK.md). The Model Fit workstream roadmaps are planning documents; their proposed standalone tools are not implemented.
 
 1. **Hardware and runtime inventory:** scan the Linux Mint host and select a model/runtime combination with tested support for the detected devices.
 2. **Capacity baseline:** measure representative candidates on each GPU alone and on selected multi-GPU combinations at several context lengths. Include fully GPU-resident and optional hybrid runs.
@@ -130,9 +130,9 @@ Run the environment report from a terminal with:
 Run the Linux-first, read-only runtime and placement inspector separately from the GUI:
 
 ```bash
-.venv/bin/python -m model_cleaver.model_inspector
-.venv/bin/python -m model_cleaver.model_inspector --json
-.venv/bin/python -m model_cleaver.model_inspector --json --watch 2
+.venv/bin/python -m model_cleaver.tools.inventory.model_inspector
+.venv/bin/python -m model_cleaver.tools.inventory.model_inspector --json
+.venv/bin/python -m model_cleaver.tools.inventory.model_inspector --json --watch 2
 ```
 
 The package also provides the short `mc-models` command after installation. Its default text output gives each endpoint-reported loaded model and a compact placement summary for whole-process GPU allocation, model buffers, KV cache, and projector split; unavailable categories are shown explicitly. `--full` adds process IDs, paths, endpoint mapping, and detailed evidence. It supports `--help`, `--json`, and `--watch SECONDS`:
@@ -153,7 +153,7 @@ The first load-and-fit evaluator is a standalone, read-only terminal app. Its pr
 .venv/bin/mc-fit --model-path '/models/example.gguf' --family 'Example family' --variant 'Q4_K_M derived' --revision 'source-commit-or-tag' --output /tmp/example-fit.json --require-loaded
 ```
 
-[`examples/mc_fit_config.json`](examples/mc_fit_config.json) shows config schema 1. It contains the exact selection, optional context/placement settings, an optional snapshot path, an output path, and whether to print the human summary. Paths in the config are resolved relative to the config file; `--snapshot` and `--output` override configured paths. If no output path is provided, a timestamped JSON result is created in the current directory. The `mc-fit` entry point is registered when the project is installed or reinstalled into the environment (`.venv/bin/python -m pip install -e .`). The equivalent module invocation is `.venv/bin/python -m model_cleaver.load_fit_evaluator --config examples/mc_fit_config.json`.
+[`examples/mc_fit_config.json`](examples/mc_fit_config.json) shows config schema 1. It contains the exact selection, optional context/placement settings, an optional snapshot path, an output path, and whether to print the human summary. Paths in the config are resolved relative to the config file; `--snapshot` and `--output` override configured paths. If no output path is provided, a timestamped JSON result is created in the current directory. The `mc-fit` entry point is registered when the project is installed or reinstalled into the environment (`.venv/bin/python -m pip install -e .`). The equivalent module invocation is `.venv/bin/python -m model_cleaver.tools.benchmarks.load_fit_evaluator --config examples/mc_fit_config.json`.
 
 By default, `mc-fit` collects a fresh snapshot through the structured `collect_snapshot()` API. `--snapshot FILE` (or `--snapshot -` for stdin) consumes a bounded `mc-models --json` snapshot. The evaluator also reads bounded Linux `/proc/meminfo` and memory-pressure counters for system RAM, swap, and pressure where available. The stable result schema 3 keeps process VRAM, model buffers, KV/compute, host-mapped memory, system memory, and device-wide capacity separate; missing evidence is unavailable. An observed load is only a partial fit result because this pass does not test speed, quality, sustained stability, or context limits. Load duration is currently unavailable unless supplied by a caller; measuring app-owned startup attempts through confirmed readiness, including long-running and timed-out attempts, is specified as future Load & Fit work in [`Benchmark_methods_1.md`](docs/benchmarks/roadmaps/Benchmark_methods_1.md).
 
@@ -208,7 +208,7 @@ mc-models() {
     }
   fi
   PYTHONPATH="$MODEL_CLEAVER_HOME/src${PYTHONPATH:+:$PYTHONPATH}" \
-    "$interpreter" -m model_cleaver.model_inspector "$@"
+    "$interpreter" -m model_cleaver.tools.inventory.model_inspector "$@"
 }
 ```
 
@@ -217,7 +217,7 @@ Edit `~/.bashrc` yourself, then load the definition into the current terminal wi
 ```bash
 export MODEL_CLEAVER_HOME="$HOME/workspace/ModelCleaver"
 PYTHONPATH="$MODEL_CLEAVER_HOME/src${PYTHONPATH:+:$PYTHONPATH}" \
-  "$MODEL_CLEAVER_HOME/.venv/bin/python" -m model_cleaver.model_inspector --json
+  "$MODEL_CLEAVER_HOME/.venv/bin/python" -m model_cleaver.tools.inventory.model_inspector --json
 ```
 
 If the checkout has no `.venv`, replace the last command's interpreter with `python3`; `mc-models` has no third-party Python dependencies. A `~/.local/bin/mc-models` wrapper can use the same module invocation, provided `~/.local/bin` is on `PATH`.

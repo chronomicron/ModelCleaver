@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from model_cleaver.load_fit_evaluator import evaluate_load_fit, format_summary
+from model_cleaver.tools.benchmarks.load_fit_evaluator import evaluate_load_fit, format_summary
 
 
 MODEL_PATH = "/models/shared/model.gguf"

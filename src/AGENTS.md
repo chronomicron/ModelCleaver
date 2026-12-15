@@ -6,7 +6,7 @@ These instructions apply to code and resources below `src/`. The project-level p
 
 - Keep core discovery, measurement, profile, and report logic independent of Qt when practical. UI modules should coordinate and display these operations rather than become the source of measurement truth.
 - Keep operating-system-specific discovery and process details behind the relevant backend modules. Linux is the current target; avoid putting Linux path or command assumptions directly into shared UI behavior.
-- Keep the standalone `mc-models`, `mc-fit`, `mc-speed`, and `mc-quality` interfaces usable from a terminal. Preserve their JSON schemas and explicit unavailable/unknown states when changing report behavior.
+- Keep the standalone `mc-models`, `mc-fit`, `mc-speed`, and `mc-quality` interfaces usable from a terminal. Their implementations live under `model_cleaver/tools/`; preserve installed command names, JSON schemas, and explicit unavailable/unknown states when reorganizing or changing report behavior. See [`tools/README.md`](model_cleaver/tools/README.md).
 - The Services page owns local runtime process/API state. The Models page requests model actions through its runtime/service interfaces. Benchmark evaluators observe an already-ready endpoint or run their configured benchmark process; they do not silently start or stop user services.
 - Keep model artifacts read-only during discovery and inspection. A transformation must create or identify a separate output and record its provenance.
 - Do not treat inventory, process presence, an HTTP response, a filename hint, or whole-device utilization as proof of model compatibility or exact placement.

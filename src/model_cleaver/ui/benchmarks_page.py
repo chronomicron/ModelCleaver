@@ -56,7 +56,7 @@ from model_cleaver.benchmark_history import (
     scan_history,
     validate_run_report_binding,
 )
-from model_cleaver.quality_evaluator import (
+from model_cleaver.tools.benchmarks.quality_evaluator import (
     _response_records,
     _validate_manifest,
     _validate_quality_result,
@@ -985,7 +985,7 @@ class BenchmarksPage(QWidget):
         except (OSError, TypeError, ValueError) as exc:
             self.status_label.setText(f"Could not prepare mc-speed run configuration: {exc}")
             return
-        arguments = ["-m", "model_cleaver.speed_evaluator", "--config", str(self._speed_config_path), "--output", str(self._speed_result_path)]
+        arguments = ["-m", "model_cleaver.tools.benchmarks.speed_evaluator", "--config", str(self._speed_config_path), "--output", str(self._speed_result_path)]
         details = {
             "mode": mode,
             "config_path": str(self._speed_config_path),
@@ -1321,7 +1321,7 @@ class BenchmarksPage(QWidget):
         except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
             self.quality_result_label.setText(f"Could not prepare quality scoring run: {exc}")
             return
-        arguments = ["-m", "model_cleaver.quality_evaluator", "--config", str(self._quality_config_path), "--output", str(self._quality_result_path)]
+        arguments = ["-m", "model_cleaver.tools.benchmarks.quality_evaluator", "--config", str(self._quality_config_path), "--output", str(self._quality_result_path)]
         speed = source["speed"]
         details = {
             "mode": "score-saved",

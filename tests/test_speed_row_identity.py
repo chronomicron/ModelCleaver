@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import unittest
 
-from model_cleaver.speed_evaluator import _test_type, _validate_rows, normalize_speed_json
+from model_cleaver.tools.benchmarks.speed_evaluator import _test_type, _validate_rows, normalize_speed_json
 
 
 ROOT = Path(__file__).resolve().parents[1]

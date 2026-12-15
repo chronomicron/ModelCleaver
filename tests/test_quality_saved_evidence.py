@@ -16,7 +16,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from model_cleaver import quality_evaluator as quality
+from model_cleaver.tools.benchmarks import quality_evaluator as quality
 
 try:
     from model_cleaver.ui.benchmarks_page import BenchmarksPage

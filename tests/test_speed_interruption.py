@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from model_cleaver import speed_evaluator
+from model_cleaver.tools.benchmarks import speed_evaluator
 try:
     from model_cleaver.ui import benchmarks_page
 except ImportError:  # GUI extra is optional for terminal-only installations.

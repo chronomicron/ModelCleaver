@@ -15,10 +15,10 @@ gui = ["PySide6-Essentials>=6.6"]
 
 [project.scripts]
 model-cleaver = "model_cleaver.__main__:main"
-mc-models = "model_cleaver.model_inspector:main"
-mc-fit = "model_cleaver.load_fit_evaluator:main"
-mc-speed = "model_cleaver.speed_evaluator:main"
-mc-quality = "model_cleaver.quality_evaluator:main"
+mc-models = "model_cleaver.tools.inventory.model_inspector:main"
+mc-fit = "model_cleaver.tools.benchmarks.load_fit_evaluator:main"
+mc-speed = "model_cleaver.tools.benchmarks.speed_evaluator:main"
+mc-quality = "model_cleaver.tools.benchmarks.quality_evaluator:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
