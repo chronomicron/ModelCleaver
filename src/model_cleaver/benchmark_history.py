@@ -12,8 +12,10 @@ from __future__ import annotations
 import heapq
 import hashlib
 import json
+import os
 from pathlib import Path
 from statistics import fmean
+import stat
 from typing import Any
 
 
@@ -37,6 +39,146 @@ def _read_object(path: Path, limit: int) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _read_regular_json(path: Path, limit: int) -> tuple[dict[str, Any] | None, int]:
+    """Read a bounded regular file without following a final symlink.
+
+    Return the number of bytes actually consumed. The history budget charges
+    that amount even when decoding or later report validation fails.
+    """
+    consumed = 0
+    fd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            return None, consumed
+        with os.fdopen(fd, "rb") as source:
+            fd = None
+            raw = source.read(max(0, limit))
+            after = os.fstat(source.fileno())
+        consumed = len(raw)
+        if after.st_size > consumed:
+            return None, consumed
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        return None, consumed
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return (value, consumed) if isinstance(value, dict) else (None, consumed)
+
+
+def _read_evidence_bytes(path: Path, limit: int, read_tracker: list[int] | None) -> bytes | None:
+    """Read bounded config/manifest/source evidence, charging scan budget when supplied."""
+    fd = None
+    consumed = 0
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags)
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            return None
+        allowed = limit
+        if read_tracker is not None:
+            remaining = max(0, MAX_TOTAL_REPORT_BYTES - read_tracker[0])
+            if before.st_size > remaining:
+                return None
+            allowed = min(allowed, remaining)
+        with os.fdopen(fd, "rb") as source:
+            fd = None
+            raw = source.read(allowed)
+            consumed = len(raw)
+            after = os.fstat(source.fileno())
+        if after.st_size > consumed:
+            return None
+        return raw
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if read_tracker is not None:
+            read_tracker[0] += consumed
+
+
+def _canonical_directory(path: str | Path) -> Path | None:
+    try:
+        canonical = Path(path).expanduser().resolve(strict=True)
+        return canonical if canonical.is_dir() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def managed_regular_file(folder: str | Path, value: Any, max_bytes: int) -> Path | None:
+    """Resolve a regular file contained in one canonical managed run folder."""
+    canonical_folder = _canonical_directory(folder)
+    if canonical_folder is None or not isinstance(value, (str, Path)) or not str(value).strip():
+        return None
+    try:
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = canonical_folder / candidate
+        # Reject a final symlink even when it resolves back into the run.
+        if stat.S_ISLNK(candidate.lstat().st_mode):
+            return None
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(canonical_folder):
+            return None
+        info = resolved.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def managed_run_records(
+    root: str | Path, max_directories: int = MAX_RUN_DIRECTORIES,
+) -> list[tuple[Path, Path, dict[str, Any]]]:
+    """Read bounded wrapper records from real immediate children of ``root``.
+
+    Invalid folders and records are skipped independently. Both timeline and
+    GUI source discovery use this boundary so symlinked/outside runs cannot be
+    trusted by one consumer while rejected by the other.
+    """
+    canonical_root = _canonical_directory(root)
+    if canonical_root is None:
+        return []
+    try:
+        limit = max(0, min(int(max_directories), MAX_RUN_DIRECTORIES))
+    except (TypeError, ValueError, OverflowError):
+        return []
+    folders: list[Path] = []
+    try:
+        for entry in canonical_root.iterdir():
+            try:
+                mode = entry.lstat().st_mode
+                if not stat.S_ISDIR(mode):
+                    continue
+                resolved = entry.resolve(strict=True)
+                if resolved.parent != canonical_root:
+                    continue
+                folders.append(resolved)
+            except (OSError, RuntimeError, ValueError):
+                continue
+    except OSError:
+        return []
+    folders = heapq.nlargest(limit, folders, key=lambda path: path.name)
+    records: list[tuple[Path, Path, dict[str, Any]]] = []
+    for folder in folders:
+        try:
+            record_path = managed_regular_file(folder, "run.json", MAX_RUN_RECORD_BYTES)
+            if record_path is None:
+                continue
+            record, _bytes_read = _read_regular_json(record_path, MAX_RUN_RECORD_BYTES)
+            if record is not None:
+                records.append((folder, record_path, record))
+        except (OSError, RuntimeError, ValueError, TypeError):
+            continue
+    return records
+
+
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -57,15 +199,10 @@ def _result_path(folder: Path, run: dict[str, Any], byte_limit: int) -> Path | N
         if not isinstance(value, (str, Path)) or not str(value):
             continue
         try:
-            candidate = Path(value).expanduser()
-            if not candidate.is_absolute():
-                candidate = folder / candidate
-            candidate = candidate.resolve(strict=False)
-            if not candidate.is_relative_to(folder.resolve()) or not candidate.is_file():
+            candidate = managed_regular_file(folder, value, min(MAX_REPORT_BYTES, byte_limit))
+            if candidate is None:
                 continue
-            if candidate.stat().st_size > min(MAX_REPORT_BYTES, byte_limit):
-                continue
-        except OSError:
+        except (OSError, RuntimeError, ValueError, TypeError):
             continue
         return candidate
     return None
@@ -102,6 +239,7 @@ def _resolved(value: Any, folder: Path | None = None) -> Path | None:
 
 def validate_run_report_binding(
     run: dict[str, Any], report: dict[str, Any], result_path: str | Path,
+    read_tracker: list[int] | None = None,
 ) -> list[str]:
     """Return binding problems between a GUI run wrapper and its evaluator report.
 
@@ -144,17 +282,20 @@ def validate_run_report_binding(
             if not expected_config_path.is_file() or expected_config_path.stat().st_size > MAX_RUN_RECORD_BYTES:
                 issues.append("declared config is missing or exceeds the validation limit")
             else:
-                config_bytes = expected_config_path.read_bytes()
-                digest = hashlib.sha256(config_bytes).hexdigest()
-                if digest != expected_config_hash:
-                    issues.append("saved config no longer matches the wrapper digest")
-                try:
-                    decoded = json.loads(config_bytes.decode("utf-8"))
-                    saved_config = decoded if isinstance(decoded, dict) else {}
-                    if not saved_config:
-                        issues.append("saved config is not a JSON object")
-                except (UnicodeError, json.JSONDecodeError):
-                    issues.append("saved config is not readable JSON")
+                config_bytes = _read_evidence_bytes(expected_config_path, MAX_RUN_RECORD_BYTES, read_tracker)
+                if config_bytes is None:
+                    issues.append("declared config could not be read within the size and history budgets")
+                else:
+                    digest = hashlib.sha256(config_bytes).hexdigest()
+                    if digest != expected_config_hash:
+                        issues.append("saved config no longer matches the wrapper digest")
+                    try:
+                        decoded = json.loads(config_bytes.decode("utf-8"))
+                        saved_config = decoded if isinstance(decoded, dict) else {}
+                        if not saved_config:
+                            issues.append("saved config is not a JSON object")
+                    except (UnicodeError, json.JSONDecodeError):
+                        issues.append("saved config is not readable JSON")
         except OSError:
             issues.append("declared config could not be revalidated")
     if saved_config:
@@ -232,8 +373,12 @@ def validate_run_report_binding(
             try:
                 if not expected_manifest_path.is_file() or expected_manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
                     issues.append("source manifest is missing or exceeds the validation limit")
-                elif hashlib.sha256(expected_manifest_path.read_bytes()).hexdigest() != expected_manifest_hash:
-                    issues.append("source manifest no longer matches the wrapper digest")
+                else:
+                    manifest_bytes = _read_evidence_bytes(expected_manifest_path, MAX_MANIFEST_BYTES, read_tracker)
+                    if manifest_bytes is None:
+                        issues.append("source manifest could not be read within the size and history budgets")
+                    elif hashlib.sha256(manifest_bytes).hexdigest() != expected_manifest_hash:
+                        issues.append("source manifest no longer matches the wrapper digest")
             except OSError:
                 issues.append("source manifest could not be revalidated")
         source_path = _resolved(run.get("source_speed_result_path"), folder)
@@ -242,8 +387,10 @@ def validate_run_report_binding(
                 if not source_path.is_file() or source_path.stat().st_size > MAX_REPORT_BYTES:
                     issues.append("source Speed report is missing or exceeds the validation limit")
                 else:
-                    digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
-                    if digest != expected_source_hash:
+                    source_bytes = _read_evidence_bytes(source_path, MAX_REPORT_BYTES, read_tracker)
+                    if source_bytes is None:
+                        issues.append("source Speed report could not be read within the size and history budgets")
+                    elif hashlib.sha256(source_bytes).hexdigest() != expected_source_hash:
                         issues.append("source Speed report no longer matches the wrapper digest")
             except OSError:
                 issues.append("source Speed report could not be revalidated")
@@ -255,8 +402,10 @@ def validate_run_report_binding(
             if not manifest_path.is_file() or manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
                 issues.append("declared manifest is missing or exceeds the validation limit")
             else:
-                digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-                if digest != manifest_hash:
+                manifest_bytes = _read_evidence_bytes(manifest_path, MAX_MANIFEST_BYTES, read_tracker)
+                if manifest_bytes is None:
+                    issues.append("declared manifest could not be read within the size and history budgets")
+                elif hashlib.sha256(manifest_bytes).hexdigest() != manifest_hash:
                     issues.append("manifest no longer matches the report digest")
         except OSError:
             issues.append("declared manifest could not be revalidated")
@@ -490,20 +639,22 @@ def _headline(kind: str, report: dict[str, Any] | None) -> str:
     return "Speed metrics unavailable"
 
 
-def _parse_report(path: Path | None) -> dict[str, Any] | None:
-    return _read_object(path, MAX_REPORT_BYTES) if path is not None else None
+def _parse_report(path: Path | None, byte_limit: int) -> tuple[dict[str, Any] | None, int]:
+    return _read_regular_json(path, min(MAX_REPORT_BYTES, max(0, byte_limit))) if path is not None else (None, 0)
 
 
-def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: int) -> dict[str, Any] | None:
+def _snapshot(
+    folder: Path,
+    record_path: Path,
+    run: dict[str, Any],
+    byte_limit: int,
+    read_tracker: list[int] | None = None,
+) -> tuple[dict[str, Any] | None, int]:
     kind_hint = str(run.get("kind", ""))
     result_path = _result_path(folder, run, byte_limit)
-    report_size = 0
-    if result_path is not None:
-        try:
-            report_size = result_path.stat().st_size
-        except OSError:
-            result_path = None
-    report = _parse_report(result_path) if result_path is not None else None
+    report, report_bytes_read = _parse_report(result_path, byte_limit)
+    if read_tracker is not None:
+        read_tracker[0] += report_bytes_read
     report_was_read = report is not None
     report_issue = None
     binding_issues: list[str] = []
@@ -520,7 +671,7 @@ def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: 
             report_issue = "Unrecognized or unversioned result report; metrics unavailable."
             report = None
         if report is not None and type(run.get("schema_version")) is int:
-            binding_issues = validate_run_report_binding(run, report, result_path)
+            binding_issues = validate_run_report_binding(run, report, result_path, read_tracker)
             if binding_issues:
                 report_issue = "Run/report binding rejected: " + "; ".join(binding_issues) + "."
     wrapper_status = _nonempty(run.get("status")) or "Unavailable"
@@ -558,7 +709,7 @@ def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: 
     # A supported run record can still appear when its report was lost; retain
     # the attempt with unavailable metrics and exact identity from the wrapper.
     if kind is None:
-        return None
+        return None, read_tracker[0] if read_tracker is not None else report_bytes_read
     identity = _identity(run, trusted_report, kind)
     trusted_data = _dict(trusted_report)
     timestamp = _nonempty(_dict(trusted_report).get("generated_utc"), run.get("finished_utc"), run.get("started_utc")) or "Unavailable"
@@ -591,28 +742,25 @@ def _snapshot(folder: Path, record_path: Path, run: dict[str, Any], byte_limit: 
         "headline": _headline(kind, trusted_report) if trusted_report is not None else ("Report not accepted · " + status if report is not None else "Metrics unavailable · report not found or unreadable"),
         "report_issue": report_issue or ("Report is unavailable, unreadable, oversized, or has an unsupported schema." if result_path is not None and report is None else None),
         "report": trusted_report or {},
-        "_report_size_bytes": report_size,
-    }
+        "_report_size_bytes": read_tracker[0] if read_tracker is not None else report_bytes_read,
+    }, read_tracker[0] if read_tracker is not None else report_bytes_read
 
 
 def scan_history(root: str | Path, max_directories: int = MAX_RUN_DIRECTORIES) -> list[dict[str, Any]]:
     """Read newest direct run folders under ``root``, capped to ``max_directories``."""
-    root_path = Path(root).expanduser()
-    limit = max(0, min(int(max_directories), MAX_RUN_DIRECTORIES))
-    try:
-        folders = heapq.nlargest(limit, (path for path in root_path.iterdir() if path.is_dir()), key=lambda path: path.name)
-    except OSError:
-        return []
     snapshots: list[dict[str, Any]] = []
     remaining_bytes = MAX_TOTAL_REPORT_BYTES
-    for folder in folders:
-        record_path = folder / "run.json"
-        run = _read_object(record_path, MAX_RUN_RECORD_BYTES)
-        if run is None:
+    for folder, record_path, run in managed_run_records(root, max_directories):
+        report_read = [0]
+        try:
+            snapshot, bytes_read = _snapshot(folder, record_path, run, remaining_bytes, report_read)
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+            # A malformed nested report or path in one run must not hide its
+            # healthy neighbors. Charge its bytes even if normalization fails.
+            remaining_bytes = max(0, remaining_bytes - report_read[0])
             continue
-        snapshot = _snapshot(folder, record_path, run, remaining_bytes)
+        remaining_bytes = max(0, remaining_bytes - bytes_read)
         if snapshot is not None:
-            remaining_bytes = max(0, remaining_bytes - snapshot.pop("_report_size_bytes", 0))
             snapshots.append(snapshot)
     return sorted(snapshots, key=lambda item: (item["timestamp"] == "Unavailable", item["timestamp"], item["run_id"]))
 

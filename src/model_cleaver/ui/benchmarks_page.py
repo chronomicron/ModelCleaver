@@ -47,7 +47,13 @@ from PySide6.QtWidgets import (
 )
 
 from model_cleaver.profile import AppProfile
-from model_cleaver.benchmark_history import format_snapshot_details, scan_history, validate_run_report_binding
+from model_cleaver.benchmark_history import (
+    format_snapshot_details,
+    managed_regular_file,
+    managed_run_records,
+    scan_history,
+    validate_run_report_binding,
+)
 from model_cleaver.quality_evaluator import (
     _response_records,
     _validate_manifest,
@@ -959,39 +965,23 @@ class BenchmarksPage(QWidget):
         self.quality_source_combo.blockSignals(True)
         self.quality_source_combo.clear()
         candidates: list[dict] = []
-        root = self._benchmark_history_root()
-        try:
-            # Run directory names start with sortable UTC-like timestamps, so
-            # listing recent runs does not need to stat every historical entry.
-            folders = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: path.name, reverse=True)
-        except OSError:
-            folders = []
-        for folder in folders[:MAX_SPEED_HISTORY_SCAN_DIRS]:
-            record_path = folder / "run.json"
+        for folder, record_path, record in managed_run_records(self._benchmark_history_root(), MAX_SPEED_HISTORY_SCAN_DIRS):
             try:
-                record, _raw = _read_bounded_json(record_path, 256 * 1024, "benchmark run record")
-            except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
-                continue
-            if (
-                record.get("kind") != "mc-speed"
-                or record.get("mode") != "endpoint"
-                or record.get("status") != "completed"
-                or record.get("cli_status") != "completed"
-            ):
-                continue
-            result_path = Path(str(record.get("result_path", ""))).expanduser().resolve(strict=False)
-            try:
-                if not result_path.is_relative_to(folder.resolve()) or not result_path.is_file():
+                if (
+                    record.get("kind") != "mc-speed"
+                    or record.get("mode") != "endpoint"
+                    or record.get("status") != "completed"
+                    or record.get("cli_status") != "completed"
+                ):
                     continue
-                if result_path.stat().st_size > MAX_QUALITY_SPEED_RESULT_BYTES:
+                result_path = managed_regular_file(folder, record.get("result_path"), MAX_QUALITY_SPEED_RESULT_BYTES)
+                if result_path is None:
                     continue
                 source = self._load_verified_speed_source(result_path, record.get("cli_run_id"))
                 issues = validate_run_report_binding(record, source["speed"], result_path)
                 if issues:
                     continue
-            except OSError:
-                continue
-            except (UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError):
+            except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError, KeyError):
                 continue
             model_id = record.get("model_id") or "model identity unavailable"
             service = record.get("service") or "local endpoint"
