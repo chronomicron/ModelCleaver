@@ -15,6 +15,12 @@ The project overview and quick-start instructions remain in the root [README](..
 ## Model optimization
 
 - [Model Fit methods catalog](optimization/catalog/MODEL_FIT_METHODS.md) — candidate runtime, placement, and model-change methods with evidence labels.
+- [Model Fit roadmap overview](optimization/roadmaps/MODEL_FIT_ROADMAP.md) — proposed shared workflow and staged development order for future fit tools.
+- [Runtime placement and settings roadmap](optimization/roadmaps/RUNTIME_PLACEMENT_ROADMAP.md) — proposed runtime configuration and device-placement tool.
+- [KV cache and working memory roadmap](optimization/roadmaps/KV_CACHE_ROADMAP.md) — proposed context, cache, concurrency, and working-memory tool.
+- [Weight representation roadmap](optimization/roadmaps/WEIGHT_REPRESENTATION_ROADMAP.md) — proposed quantization and artifact-conversion tool.
+- [Structural or capability changes roadmap](optimization/roadmaps/STRUCTURAL_CHANGES_ROADMAP.md) — proposed pruning, architecture, distillation, and adapter tool.
+- These are planning documents only; the proposed group-specific commands and apps are not implemented.
 - [Optimization playbook](optimization/catalog/OPTIMIZATION_PLAYBOOK.md) — experiment design and candidate comparison process.
 - `optimization/proposals/` — draft additions to maintained catalogs.
 - `optimization/reviews/` — collected reviewer notes and proposals, not verified presets.

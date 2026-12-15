@@ -7,6 +7,17 @@ A running, test-oriented catalog of ways to run a capable model on smaller, olde
 - A paper result or a supported command-line option is a lead, not proof that a particular model, runtime build, GPU architecture, or task will work well.
 - Keep the original model immutable. Build each converted or structurally changed candidate from a pinned original revision, and record its hash.
 
+## Four workstreams and roadmaps
+
+The methods below are classified by their **primary implementation workstream**. Cross-cutting effects and dependencies are called out in the roadmap entries; a method that affects multiple resources is not treated as evidence that those resources all improve.
+
+1. [Runtime placement and settings](../roadmaps/RUNTIME_PLACEMENT_ROADMAP.md) — change where unchanged weights execute, runtime placement, device ordering, backends, or inference-time speed settings.
+2. [KV cache and working memory](../roadmaps/KV_CACHE_ROADMAP.md) — manage active context state, KV, sequence concurrency, prompt history, and temporary inference memory without changing stored weights.
+3. [Weight representation](../roadmaps/WEIGHT_REPRESENTATION_ROADMAP.md) — change encoded tensors, precision, quantization, or compact weight formats; creates a distinct artifact.
+4. [Structural or capability changes](../roadmaps/STRUCTURAL_CHANGES_ROADMAP.md) — change model structure, train/derive a smaller model, or add/remove capabilities; creates a new model or component set.
+
+The [overall Model Fit roadmap](../roadmaps/MODEL_FIT_ROADMAP.md) defines shared identity, provenance, evaluator, and sequencing requirements. The group roadmaps classify every method in this catalog and propose a future standalone CLI/app boundary. These are plans only; none of the proposed group-specific tools is implemented by this document.
+
 
 
 ## Quick map: what a method reduces
@@ -35,9 +46,11 @@ When an idea is ready to become a reproducible recipe, add a short entry with:
 - **Result:** artifact size, peak memory per device and system RAM, prompt/generation speed, task-level quality, and logs.
 
 
-## Methods to try
+## Existing detailed catalog entries
 
-### Runtime placement and memory use — leaves model weights unchanged
+This catalog retains its detailed entries and source notes under the subject headings below. Use the four workstream roadmaps above for the complete primary-group assignment and cross-references; operational campaign tactics remain cross-cutting rather than a fifth model-change group.
+
+### Runtime placement and memory use — Group 1; leaves model weights unchanged
 
 - **Layer placement across selected GPUs** — assign contiguous layer groups to the available cards; measure per-GPU peaks and speed for each split. Layer sizes and non-weight buffers differ, so equal layer counts are only a starting point. *Changes:* per-GPU weight placement, possibly KV placement and speed; no artifact-size or model-quality change. **Runtime option; compatibility must be checked.**
 - **Uneven splits for mismatched cards** — allocate more layers or weight share to a card with more usable memory or faster execution, then sweep nearby placements. Include device order in the run record. *Changes:* per-GPU fit and speed; no artifact-size change. **Candidate.**
@@ -59,7 +72,7 @@ When an idea is ready to become a reproducible recipe, add a short entry with:
 - **CPU/RAM tuning** — record RAM headroom, swap activity, CPU threads, NUMA placement (where relevant), and background load during hybrid runs. These can affect CPU-offload speed and stability, not the model's encoded weight size. **Measurement/tuning item.**
 - **Pin PyTorch builds for Pascal** — PyTorch 2.8 removed Maxwell/Pascal support from its CUDA 12.8 and 12.9 builds; the CUDA 12.6 build retained it in the referenced release matrix. Recheck the exact PyTorch release before using HQQ, bitsandbytes, or another PyTorch-based tool, and record the wheel/build in results. **[Perplexity] Compatibility constraint, not a model optimization.**
 
-### Weight representation and quantization — changes the model artifact
+### Weight representation and quantization — Group 3; changes the model artifact
 
 - **HQQ calibration-free quantization** — HQQ offers post-training weight quantization without a calibration dataset, including very low-bit options. It changes the artifact and needs a compatible execution path. **[Perplexity] Research/tool candidate; PyTorch/CUDA and Pascal kernel compatibility must be established before treating it as usable here.** Compare against a pinned GGUF quant at matched artifact size and task quality.
 - **bitsandbytes low-bit weight quantization (NF4/FP4)** — a PyTorch loading path distinct from LLM.int8(), whose hardware requirements differ. The current install guide lists NVIDIA CC 6.0+ for the library overall; verify the exact 4-bit operation, PyTorch build, and model rather than assuming every feature follows that floor. **[Perplexity] Candidate; measure memory and speed, not just load success.**
@@ -89,7 +102,7 @@ When an idea is ready to become a reproducible recipe, add a short entry with:
 - **Direct-source quantization at a matched artifact budget** — for an existing requantized candidate, compare against a fresh quantization from the pinned highest-fidelity source, holding the target artifact size (actual bytes, not nominal BPW) constant. Record source revision and per-tensor types, quantizer/options, output tensor types and fallbacks; compare task quality and speed. Keep calibration and evaluation data disjoint. This isolates the cost of quantizing an already-quantized source from the choice of target format. **[Astra] High-priority controlled experiment; source/tensor mapping and converter support must be verified.**
 - **Very-low-bit or ternary/binary formats** — investigate only where a maintained runtime/kernel supports the target architecture; extreme compression can cause a sharp task-quality or speed loss. **Research candidate, high risk.**
 
-### Active inference memory — leaves the stored weight artifact unchanged
+### Active inference memory — Group 2; leaves the stored weight artifact unchanged
 
 - **KV-cache quantization** — store keys/values at lower precision (such as supported 8-bit or 4-bit types) to reduce memory that grows with context and active sequences. Validate supported key/value formats, attention kernels, model architecture, and GPU backend; some split modes do not combine with quantized KV. *Changes:* runtime cache memory, potentially speed/quality; not weight-file size. **Runtime-specific.**
 - **Advanced KV quantization** — compare KIVI with methods such as KVQuant and TurboQuant, which explore non-uniform, per-channel, or vector quantization for cache tensors. These are cache methods, not weight-file compression. Check for a maintained implementation in the chosen runtime and measure quality at the intended context. **[Grok] Research lead; paper results do not establish availability in our inference build.**
@@ -111,13 +124,13 @@ When an idea is ready to become a reproducible recipe, add a short entry with:
 - **Keep CUDA toolkit build support separate from driver runtime support** — NVIDIA says CUDA 13 removes NVCC offline compilation targets below CC 7.5, while applications built with CUDA 12.9 or earlier continue to run on hardware supported by the driver; NVIDIA identifies driver branch 580 as the final branch for pre-7.5 GPUs, with support through mid-2028. For Pascal builds, check the exact toolkit, compiler target, runtime libraries, and driver rather than treating “CUDA version” as one compatibility switch. **[Claude]** This is a compatibility constraint for the experiment plan, not a model-compression method.
 - **Prompt length and generation cap** — use shorter prompts and output limits for fixed benchmark runs to bound active memory and make comparisons repeatable. **Workload control.**
 
-### Inference speed methods — primarily affect tokens per second
+### Inference speed methods — Group 1; primarily affect tokens per second
 
 - **Speculative decoding** — use a draft model or a no-extra-model prompt/context lookup mode to propose tokens for the target to verify. llama.cpp documents n-gram modes such as `ngram-cache`, `ngram-simple`, and `ngram-map-k`; these avoid loading a separate draft model but are most useful when outputs reuse text from the prompt/history. Other modes (for example EAGLE/MTP) may need model-specific artifacts or additional memory. Measure acceptance and end-to-end speed by task. **[Grok][Perplexity] Candidate; does not shrink target weights.**
 - **Lookahead decoding and LayerSkip** — lookahead is a research decoding method that drafts/verifies token blocks without a separate model; LayerSkip needs checkpoints trained for early exits. Both are useful references, but neither is a drop-in setting for an arbitrary GGUF, and Pascal compatibility/performance is not established. **[Perplexity] Research leads; prioritize supported llama.cpp n-gram modes first.**
 - **Repeat-count controls in looped architectures** — where a model/runtime explicitly exposes a recurrent or loop count, test whether fewer repeats reduce per-token compute or latency. If the same block's weights are reused, changing the count does not reduce stored weight size or weight VRAM; it may change output quality or behavior. Treat this as a model-specific speed/quality setting, and verify runtime support before considering it. **[Claude] Research candidate for looped models such as the Inkling architecture; not a memory-saving technique.**
 
-### Change model structure — creates a new architecture/artifact
+### Change model structure — Group 4; creates a new architecture/artifact
 
 - **Structured pruning** — remove complete attention heads, MLP channels/blocks, or other coupled structures so the exported model is physically smaller and can use dense kernels. Requires architecture-aware tooling and usually recovery fine-tuning; arbitrary zeroing may not save runtime memory or improve speed. **Research method; high compatibility risk.**
 - **Layer pruning / depth reduction** — identify and remove selected transformer layers, then evaluate and, where useful, fine-tune the shortened model. Fewer layers can reduce weights and compute, but quality loss can be uneven and model metadata/export must match the changed architecture. **Research method; high quality risk.**
@@ -132,7 +145,7 @@ When an idea is ready to become a reproducible recipe, add a short entry with:
 - **Wanda pruning** — rank weights using weight magnitude and input-activation norms, then prune with a calibration sample. Unstructured zeros reduce deployment size only if the chosen format and runtime encode and exploit sparsity; otherwise this is primarily a quality/structure experiment. **[Perplexity] Research lead.**
 - **Minitron-style structured pruning plus distillation** — remove width, depth, or heads and distill from a stronger teacher to produce a smaller dense student. This can yield a conventional deployable model, but requires training resources and quality evaluation; it is not a quick inference-time setting. **[Perplexity] Research lead.**
 
-### Other runtime and research-system leads — compatibility varies
+### Other runtime and research-system leads — Group 1 adapters; compatibility varies
 
 - **KTransformers** — CPU/GPU hybrid execution for supported MoE models, with CPU expert kernels. Useful as a reference for expert placement, but its documented workloads and optimized stack target newer platforms; do not plan it as a Pascal deployment without explicit compatibility evidence. **[Perplexity] Reference architecture.**
 - **PowerInfer** — uses activation locality to place frequently active neurons on GPU and compute less active ones on CPU. Benefits depend on architecture and activation sparsity; the research system does not establish suitability for current dense models or Pascal. **[Perplexity] Research lead.**
@@ -140,20 +153,20 @@ When an idea is ready to become a reproducible recipe, add a short entry with:
 - **PagedAttention and RadixAttention** — reference designs for KV block allocation and shared-prefix reuse. Published system results do not mean the corresponding servers run on Pascal; use supported llama.cpp cache controls for current-hardware tests. **[Perplexity] Design references, not confirmed Pascal runtimes.**
 - **Other-vendor paths: Vulkan, OpenVINO/NNCF, IPEX-LLM, and SYCL** — retain these as compatibility paths for future AMD, Intel, or mixed-vendor profiles. They are not NVIDIA compression settings; compare backend support and model format separately. **[Perplexity] Cross-vendor roadmap leads.**
 
-### Train a smaller model from a stronger one
+### Train a smaller model from a stronger one — Group 4
 
 - **Knowledge distillation** — train a smaller student using teacher logits, generated examples, or both. The student has a genuinely smaller architecture and can be designed around target hardware, but this is a new training project requiring data, compute, evaluation, and a compatible student runtime. **High potential; higher cost.**
 - **Task-focused synthetic data** — use a teacher (local, remote, or otherwise available) to create examples for specific tasks, then fine-tune a smaller student. Keep task-specific scores and data provenance; success on the target tasks does not establish broad capability retention. **Candidate.**
 - **On-policy / response distillation** — let the student generate trajectories and train it to match teacher preferences or distributions on those trajectories. Can target generation behavior but requires teacher access and a training pipeline. **Research candidate.**
 - **Continued pretraining on a focused corpus** — adapt a smaller student to a domain after choosing the architecture; this is capability specialization, not a direct shrink operation on the teacher. **Candidate with data/licensing checks.**
 
-### Fine-tuning and adapters
+### Fine-tuning and adapters — Group 4
 
 - **LoRA / QLoRA** — adapt a base model with low-rank trainable adapters; QLoRA reduces training memory by quantizing the frozen base. Useful for behavior/domain changes, but adapters alone generally do not reduce the base model's inference footprint. **Training technique, not weight shrinkage.**
 - **Merge adapter, then quantize** — merge adapters into a copied base checkpoint and quantize the merged result for deployment. This can simplify serving and avoid loading a separate adapter, but does not guarantee a smaller artifact or preserve quality; compare against quantizing the untouched base. **Candidate.**
 - **Adapter composition or selective loading** — load only the task adapter required at runtime if supported. This can reduce task-specific extra weights versus separate full fine-tunes, but the base model is still required. **Deployment option.**
 
-### Search and campaign tactics
+### Search and campaign tactics — cross-cutting experiment process, not a model method group
 
 - **Baseline first** — benchmark the unchanged model in its normal usable setup, including CPU/RAM spill, before changing weights or runtime settings.
 - **One variable at a time for screening** — separate artifact changes (quantization/pruning) from runtime changes (split, context, KV type, batch). Later test promising combinations.
