@@ -728,6 +728,12 @@ def _run_smoke(config: dict[str, Any], config_bytes: bytes, config_path: Path, o
 
 
 def main(argv: list[str] | None = None) -> int:
+    # GUI cancellation uses SIGTERM. Convert it to checkpoint-aware Ctrl-C
+    # handling in smoke mode and a clean exit in offline scoring.
+    if hasattr(signal, "SIGTERM"):
+        def cancel_on_sigterm(_signum, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, cancel_on_sigterm)
     parser = argparse.ArgumentParser(prog="mc-quality", description="Run the local five-task smoke suite or score saved pilot responses offline.", epilog="Exit codes: 0=completed report; 2=invalid config/input; 3=endpoint/evaluation failure with partial report; 4=result write failure; 5=written report with unresolved review when required; 130=interrupted with checkpoint.")
     parser.add_argument("--config", required=True, type=Path, help="Version 1 JSON setup file")
     parser.add_argument("--output", type=Path, help="Override result JSON path")
@@ -806,6 +812,9 @@ def main(argv: list[str] | None = None) -> int:
             manifest, hashlib.sha256(manifest_bytes).hexdigest(), speed, hashlib.sha256(speed_bytes).hexdigest(),
             str(config_path), hashlib.sha256(config_bytes).hexdigest(), str(output_path), str(manifest_path),
         )
+    except KeyboardInterrupt:
+        print("mc-quality: interrupted before result write; source evidence was left unchanged", file=sys.stderr)
+        return 130
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         print(f"mc-quality: saved-answer evidence rejected: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

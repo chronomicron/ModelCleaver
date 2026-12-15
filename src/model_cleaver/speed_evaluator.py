@@ -305,7 +305,7 @@ def _normalize_row(row: dict[str, Any], index: int) -> dict[str, Any]:
 
 def normalize_speed_json(
     rows: list[dict[str, Any]], input_path: str, input_hash: str, selection: dict[str, Any],
-    config_path: str, config_hash: str, output_path: str,
+    config_path: str, config_hash: str, output_path: str, run_id: str | None = None,
 ) -> dict[str, Any]:
     rows = _validate_rows(rows)
     first = rows[0]
@@ -349,7 +349,7 @@ def normalize_speed_json(
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "result_schema": {"name": "model_cleaver.speed_result", "version": RESULT_SCHEMA_VERSION},
-        "run_id": str(uuid.uuid4()),
+        "run_id": run_id or str(uuid.uuid4()),
         "status": "completed",
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         "evaluator": {"name": "model_cleaver.speed_evaluator", "version": evaluator_version, "version_source": evaluator_source, "version_confidence": evaluator_confidence},
@@ -413,9 +413,49 @@ def _write_atomic(path: Path, result: dict[str, Any]) -> None:
             pass
 
 
-def _interrupted_result(config: dict[str, Any], config_bytes: bytes, config_path: Path, output_path: Path) -> dict[str, Any]:
-    """Write a small identity-bearing result when cancellation interrupts a run."""
+def _interrupted_result(
+    config: dict[str, Any], config_bytes: bytes, config_path: Path, output_path: Path,
+    run_id: str, checkpoint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Finalize the same run, preserving a matching durable checkpoint if present."""
+    config_hash = hashlib.sha256(config_bytes).hexdigest()
+    if checkpoint is None:
+        try:
+            saved, _saved_bytes, _saved_path = _read_json(output_path, MAX_SOURCE_BYTES, "speed checkpoint")
+            saved_config = saved.get("config") if isinstance(saved, dict) else None
+            saved_execution = saved.get("execution") if isinstance(saved, dict) else None
+            if (
+                isinstance(saved, dict)
+                and saved.get("run_id") == run_id
+                and isinstance(saved_config, dict)
+                and saved_config.get("sha256") == config_hash
+                and isinstance(saved_execution, dict)
+                and Path(str(saved_execution.get("result_path", ""))).resolve(strict=False) == output_path.resolve(strict=False)
+            ):
+                checkpoint = saved
+        except (OSError, RuntimeError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+            checkpoint = None
+    if checkpoint is not None:
+        result = checkpoint
+        result["status"] = "interrupted"
+        result["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        result["generated_utc"] = result["finished_utc"]
+        execution = result.get("execution")
+        if isinstance(execution, dict):
+            execution["cancellation"] = "owned run interrupted; last durable checkpoint and retained raw output are preserved"
+        capture = result.get("response_capture")
+        if isinstance(capture, dict):
+            capture["status"] = "interrupted"
+        limitations = result.get("limitations")
+        if not isinstance(limitations, list):
+            limitations = result["limitations"] = []
+        note = "The run was interrupted; completed checkpoint data and retained raw output are preserved."
+        if note not in limitations:
+            limitations.append(note)
+        return result
+
     selection = config.get("selection", {})
+    recorded_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     execution: dict[str, Any] = {
         "mode": config.get("mode"),
         "run_label": config.get("run_label"),
@@ -429,10 +469,13 @@ def _interrupted_result(config: dict[str, Any], config_bytes: bytes, config_path
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "result_schema": {"name": "model_cleaver.speed_result", "version": RESULT_SCHEMA_VERSION},
-        "run_id": str(uuid.uuid4()),
+        "run_id": run_id,
         "status": "interrupted",
-        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-        "config": {"schema_version": CONFIG_SCHEMA_VERSION, "path": str(config_path), "sha256": hashlib.sha256(config_bytes).hexdigest()},
+        # This fallback is created after the interruption, so it cannot claim
+        # a trustworthy run start time. Keep only timestamps for this record.
+        "generated_utc": recorded_utc,
+        "finished_utc": recorded_utc,
+        "config": {"schema_version": CONFIG_SCHEMA_VERSION, "path": str(config_path), "sha256": config_hash},
         "selection": {
             "runtime_model_id": selection.get("runtime_model_id"),
             "artifact_path": selection.get("path"),
@@ -757,13 +800,16 @@ def _endpoint_record(request_id: str, user_prompt: str, capture: dict[str, Any])
     }
 
 
-def _run_endpoint(config: dict[str, Any], config_bytes: bytes, config_path: Path, output_path: Path) -> tuple[dict[str, Any], int]:
+def _run_endpoint(
+    config: dict[str, Any], config_bytes: bytes, config_path: Path, output_path: Path,
+    run_id: str | None = None,
+) -> tuple[dict[str, Any], int]:
     manifest, manifest_bytes, manifest_path = _endpoint_manifest(config)
     headers, auth_metadata = _load_endpoint_auth(config)
     runtime = config["runtime"]
     selection = config["selection"]
     protocol = manifest["protocol"]
-    run_id = str(uuid.uuid4())
+    run_id = run_id or str(uuid.uuid4())
     started_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     try:
         evaluator_version = package_version("model-cleaver")
@@ -829,6 +875,7 @@ def _run_endpoint(config: dict[str, Any], config_bytes: bytes, config_path: Path
     def progress(phase: str, item_id: str, completed: int, total: int, status: str) -> None:
         print(json.dumps({"run_id": run_id, "sequence": completed, "phase": phase, "item_id": item_id, "completed": completed, "total": total, "status": status}), file=sys.stderr, flush=True)
 
+    checkpoint()
     try:
         identity_start = _probe_endpoint_identity(config, headers)
         result["execution"]["identity_probe_requests"] = 1 + (1 if runtime["protocol"] == "ollama-chat" and identity_start.get("version_source") == "Ollama /api/version" else 0)
@@ -873,12 +920,13 @@ def _run_endpoint(config: dict[str, Any], config_bytes: bytes, config_path: Path
     if warmup_capture["status"] != "completed":
         for item in manifest["items"]:
             result["response_capture"]["records"].append({"item_id": item["id"], "id": item["id"], "status": "not_run", "outcome": "not_run", "prompt": item["user_prompt"], "response_text": "", "reason": "Warm-up did not complete."})
-        result["status"] = "partial_failed"
-        result["response_capture"]["status"] = "partial_failed"
+        was_interrupted = warmup_capture["status"] == "interrupted"
+        result["status"] = "interrupted" if was_interrupted else "partial_failed"
+        result["response_capture"]["status"] = result["status"]
         result["execution"]["not_run"] = len(manifest["items"])
         result["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         checkpoint()
-        return result, 130 if warmup_capture["status"] == "interrupted" else 3
+        return result, 130 if was_interrupted else 3
 
     failed = False
     for index, item in enumerate(manifest["items"]):
@@ -912,7 +960,8 @@ def _run_endpoint(config: dict[str, Any], config_bytes: bytes, config_path: Path
         checkpoint()
         if failed:
             break
-    result["status"] = "partial_failed" if failed else "completed"
+    interrupted = any(record.get("status") == "interrupted" for record in result["response_capture"]["records"])
+    result["status"] = "interrupted" if interrupted else ("partial_failed" if failed else "completed")
     result["response_capture"]["status"] = result["status"]
     result["summary"] = {
         "pilot_requests_scheduled": len(manifest["items"]),
@@ -921,6 +970,11 @@ def _run_endpoint(config: dict[str, Any], config_bytes: bytes, config_path: Path
         "warmup_included": False,
         "client_end_to_end_seconds_mean": statistics.fmean([test["summary"]["client_end_to_end_seconds"] for test in result["tests"] if isinstance(test["summary"].get("client_end_to_end_seconds"), (int, float))]) if any(isinstance(test["summary"].get("client_end_to_end_seconds"), (int, float)) for test in result["tests"]) else None,
     }
+    if interrupted:
+        result["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        checkpoint()
+        return result, 130
+
     identity_problem = False
     try:
         identity_end = _probe_endpoint_identity(config, headers)
@@ -1121,11 +1175,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"mc-speed: unsafe output path: {exc}", file=sys.stderr)
         return 2
+    run_id = str(uuid.uuid4())
     if config["mode"] == "endpoint":
         if args.input:
             parser.error("--input applies only to import mode")
         try:
-            result, exit_code = _run_endpoint(config, config_bytes, config_path, output_path)
+            result, exit_code = _run_endpoint(config, config_bytes, config_path, output_path, run_id)
         except OSError as exc:
             print(f"mc-speed: result checkpoint write failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 4
@@ -1133,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"mc-speed: endpoint setup failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 2
         except KeyboardInterrupt:
-            result = _interrupted_result(config, config_bytes, config_path, output_path)
+            result = _interrupted_result(config, config_bytes, config_path, output_path, run_id)
             try:
                 _write_atomic(output_path, result)
             except OSError as exc:
@@ -1173,12 +1228,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.input:
             parser.error("--input applies only to import mode")
         try:
+            running_checkpoint = _interrupted_result(config, config_bytes, config_path, output_path, run_id)
+            running_checkpoint["status"] = "running"
+            running_checkpoint.pop("finished_utc", None)
+            running_checkpoint["runtime"]["status"] = "running"
+            running_checkpoint["response_capture"]["status"] = "not_applicable"
+            running_checkpoint["execution"].pop("cancellation", None)
+            running_checkpoint["limitations"] = ["llama-bench has not completed; any raw output is provisional."]
+            _write_atomic(output_path, running_checkpoint)
             source_bytes, run_info = _run_llama_bench(config, output_path)
             raw_value = json.loads(source_bytes.decode("utf-8"))
             rows = _validate_rows(raw_value)
             source_path = Path(run_info["raw_stdout_path"])
         except KeyboardInterrupt:
-            result = _interrupted_result(config, config_bytes, config_path, output_path)
+            result = _interrupted_result(config, config_bytes, config_path, output_path, run_id)
             try:
                 _write_atomic(output_path, result)
             except OSError as exc:
@@ -1204,7 +1267,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     result = normalize_speed_json(
         rows, str(source_path), hashlib.sha256(source_bytes).hexdigest(), config.get("selection", {}),
-        str(config_path), hashlib.sha256(config_bytes).hexdigest(), str(output_path),
+        str(config_path), hashlib.sha256(config_bytes).hexdigest(), str(output_path), run_id,
     )
     if manifest_link is not None:
         result["manifest"] = manifest_link

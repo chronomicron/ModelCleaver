@@ -106,3 +106,7 @@ For diagnostic output without starting the GUI:
 ```bash
 .venv/bin/model-cleaver --doctor
 ```
+
+### Evaluator interruption behavior
+
+`mc-speed` keeps one run ID across its phases and writes a running checkpoint before endpoint capture or an owned `llama-bench` child starts. On interruption it finalizes a matching checkpoint without discarding completed response records; if no checkpoint exists, it writes an interrupted report without claiming a run start timestamp. The Benchmarks page uses the same bounded cancellation path for Stop and window close, cleaning up only the evaluator's isolated process group and leaving endpoint services untouched. `mc-quality` also handles termination through its checkpoint-aware path. These behaviors are covered by synthetic tests; no live model or service is stopped by the evaluator.

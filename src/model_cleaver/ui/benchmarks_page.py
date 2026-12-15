@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import shutil
 import statistics
 import sys
@@ -65,6 +66,45 @@ from model_cleaver.quality_evaluator import (
 MAX_QUALITY_SPEED_RESULT_BYTES = 8 * 1024 * 1024
 MAX_QUALITY_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_SPEED_HISTORY_SCAN_DIRS = 100
+VALID_SPEED_RESULT_STATUSES = frozenset({
+    "completed", "partial_failed", "preflight_failed", "model_not_ready",
+    "identity_changed", "identity_end_unavailable", "running", "interrupted",
+})
+
+
+def _signal_evaluator_tree(process: QProcess, isolated_session: bool, force: bool = False) -> None:
+    """Signal only the QProcess-owned session, never a configured API service."""
+    sig = getattr(signal, "SIGKILL", None) if force else getattr(signal, "SIGTERM", None)
+    if sig is None:
+        process.kill() if force else process.terminate()
+        return
+    pid = int(process.processId() if hasattr(process, "processId") else process.pid)
+    if os.name == "posix" and isolated_session and pid > 0:
+        try:
+            os.killpg(pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            # Keep cancellation usable if the platform denies group signalling;
+            # the evaluator itself still owns and cleans its llama-bench child.
+            pass
+    process.kill() if force else process.terminate()
+
+
+def _configure_evaluator_session(process: QProcess) -> bool:
+    """Put a GUI-launched evaluator in its own POSIX session for safe tree cleanup."""
+    parameters_type = getattr(QProcess, "UnixProcessParameters", None)
+    process_flags = getattr(QProcess, "UnixProcessFlag", None)
+    if os.name != "posix" or parameters_type is None or process_flags is None or not hasattr(process, "setUnixProcessParameters"):
+        return False
+    try:
+        parameters = parameters_type()
+        parameters.flags = parameters.flags | process_flags.CreateNewSession
+        process.setUnixProcessParameters(parameters)
+        return True
+    except (AttributeError, TypeError, RuntimeError):
+        return False
 
 
 def _cpu_thermal_throttle_counters() -> dict[str, int]:
@@ -138,6 +178,8 @@ class BenchmarksPage(QWidget):
         self._selected_history_snapshot: dict | None = None
         self._activity_label = ""
         self._stop_requested = False
+        self._cancel_disposition: str | None = None
+        self._process_session_isolated = False
         self._cpu_throttle_timer = QTimer(self)
         self._cpu_throttle_timer.setInterval(2000)
         self._cpu_throttle_timer.timeout.connect(self._sample_cpu_thermal_throttle)
@@ -603,6 +645,8 @@ class BenchmarksPage(QWidget):
             self.status_label.setText(f"Could not create the benchmark output folder: {exc}")
             return False
         self._stop_requested = False
+        self._cancel_disposition = None
+        self._process_session_isolated = False
         self._stream_buffers = {False: "", True: ""}
         self._record_path = run_dir / "run.json"
         self._log_path = run_dir / "output.log"
@@ -630,6 +674,7 @@ class BenchmarksPage(QWidget):
             return False
 
         process = QProcess(self)
+        self._process_session_isolated = _configure_evaluator_session(process)
         process.setProgram(program)
         process.setArguments(arguments)
         if environment:
@@ -861,7 +906,7 @@ class BenchmarksPage(QWidget):
         expected_schema = {"name": "model_cleaver.speed_result", "version": 1}
         if not isinstance(result, dict) or result.get("result_schema") != expected_schema or result.get("schema_version") != 1:
             raise ValueError("result schema/version is missing or unsupported")
-        if result.get("status") not in {"completed", "partial_failed", "preflight_failed", "identity_changed", "identity_end_unavailable", "running", "interrupted"}:
+        if result.get("status") not in VALID_SPEED_RESULT_STATUSES:
             raise ValueError("result terminal status is missing or unrecognized")
         try:
             uuid.UUID(result.get("run_id", ""))
@@ -1569,8 +1614,9 @@ class BenchmarksPage(QWidget):
         self._read_output(process, True)
         self._flush_output_buffers()
         ok = exit_status == QProcess.ExitStatus.NormalExit and exit_code == 0
-        status = "stopped" if self._stop_requested else ("completed" if ok else "failed")
-        self._finish_record(status, exit_code, "" if ok or self._stop_requested else f"Process exit status: {exit_status}")
+        status = self._cancel_disposition or ("completed" if ok else "failed")
+        cancelled = self._cancel_disposition is not None
+        self._finish_record(status, exit_code, "" if ok or cancelled else f"Process exit status: {exit_status}")
 
     def _finish_record(self, status: str, exit_code: int | None, error: str) -> None:
         self._stop_cpu_thermal_monitor()
@@ -1583,7 +1629,7 @@ class BenchmarksPage(QWidget):
                 speed_summary = self._speed_result_summary(result)
                 if status == "completed" and result.get("status") == "completed":
                     self.speed_result_label.setText(f"Completed · {speed_summary} Result: {self._speed_result_path}")
-                elif status == "stopped":
+                elif status in {"stopped", "interrupted_by_app_close"}:
                     self.speed_result_label.setText(f"Cancelled · partial report retained · {speed_summary} Result: {self._speed_result_path}")
                 else:
                     status = "partial_report" if result.get("status") != "completed" else "invalid_completion"
@@ -1650,15 +1696,32 @@ class BenchmarksPage(QWidget):
             self.refresh_family_history()
         if process:
             process.deleteLater()
+        self._cancel_disposition = None
+        self._process_session_isolated = False
 
-    def stop_run(self) -> None:
+    def _cancel_process(self, disposition: str, wait_for_finish: bool) -> None:
         process = self._process
         if process is None:
             return
         self._stop_requested = True
-        self.status_label.setText("Stopping benchmark process…")
-        process.terminate()
-        QTimer.singleShot(8000, lambda p=process: p.kill() if p.state() != QProcess.ProcessState.NotRunning else None)
+        self._cancel_disposition = disposition
+        self.status_label.setText("Stopping benchmark process and its owned children…")
+        _signal_evaluator_tree(process, self._process_session_isolated)
+        if wait_for_finish:
+            if process.state() != QProcess.ProcessState.NotRunning and not process.waitForFinished(7500):
+                _signal_evaluator_tree(process, self._process_session_isolated, force=True)
+                process.waitForFinished(1000)
+            if self._process is process and process.state() == QProcess.ProcessState.NotRunning:
+                self._process_finished(process, process.exitCode(), process.exitStatus())
+        else:
+            QTimer.singleShot(
+                7500,
+                lambda p=process, isolated=self._process_session_isolated: _signal_evaluator_tree(p, isolated, force=True)
+                if self._process is p else None,
+            )
+
+    def stop_run(self) -> None:
+        self._cancel_process("stopped", wait_for_finish=False)
 
     def _set_running(self, running: bool) -> None:
         self.run_speed_button.setEnabled(not running)
@@ -1668,12 +1731,5 @@ class BenchmarksPage(QWidget):
         self.stop_button.setEnabled(running)
 
     def stop_on_close(self) -> None:
-        process = self._process
-        if process is None:
-            return
         self._stop_cpu_thermal_monitor()
-        self._stop_requested = True
-        self._record["status"] = "interrupted_by_app_close"
-        self._record["finished_utc"] = _utc_now()
-        self._save_record()
-        process.kill()
+        self._cancel_process("interrupted_by_app_close", wait_for_finish=True)
