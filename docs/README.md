@@ -5,6 +5,7 @@ The project overview and quick-start instructions remain in the root [README](..
 ## Project planning
 
 - [Development roadmap](project/ROADMAP.md) — project phases, current implementation state, and planned work.
+- [Claude roadmap synthesis](project/Claude_Roadmap.md) — proposed CLI/tool roadmap and adapter-based architecture; advice and unverified runtime claims remain proposals until checked.
 
 ## Benchmarks
 
@@ -35,6 +36,7 @@ The project overview and quick-start instructions remain in the root [README](..
 ## Review history
 
 - [Mentat technical review](reviews/Mentat_Mods.md) — findings, completion status, and fix history.
+- [Claude code review](reviews/Claude_codereview.md) — partial static review notes (through Part 3); claims have not been independently verified.
 
 ## Experiment records
 
