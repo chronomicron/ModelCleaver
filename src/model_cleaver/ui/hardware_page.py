@@ -5,7 +5,7 @@ themselves.
 Entry point: `HardwarePage`; instantiated by `MainWindow`, which also reads its selected GPU UUIDs for benchmarks.
 Version history: see Git history for this file."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea,
@@ -17,6 +17,24 @@ from model_cleaver.hardware import HardwareSnapshot, scan_hardware
 from model_cleaver.profile import AppProfile
 
 
+class _HardwareScanSignals(QObject):
+    finished = Signal(object, str)
+
+
+class _HardwareScanWorker(QRunnable):
+    """Run potentially slow host probes without blocking the Qt event loop."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.signals = _HardwareScanSignals()
+
+    def run(self) -> None:
+        try:
+            self.signals.finished.emit(scan_hardware(), "")
+        except Exception as exc:
+            self.signals.finished.emit(None, f"{type(exc).__name__}: {exc}")
+
+
 class HardwarePage(QWidget):
     profile_save_requested = Signal()
     CATEGORIES = ("GPUs", "Motherboard / CPU / RAM", "Storage", "Power / Cooling")
@@ -26,6 +44,8 @@ class HardwarePage(QWidget):
         self.profile = profile
         self.snapshot: HardwareSnapshot | None = None
         self.gpu_checks: dict[str, QCheckBox] = {}
+        self._scan_worker: _HardwareScanWorker | None = None
+        self._scan_pool = QThreadPool.globalInstance()
         settings = self._settings()
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
@@ -235,8 +255,26 @@ class HardwarePage(QWidget):
             checkbox.setChecked(uuid in selected if selected else True)
 
     def refresh(self) -> None:
+        if self._scan_worker is not None:
+            return
         previous = set(self.selected_gpu_uuids())
-        snapshot = scan_hardware()
+        self._pending_gpu_selection = previous
+        worker = _HardwareScanWorker()
+        self._scan_worker = worker
+        self.refresh_button.setEnabled(False)
+        self.scan_status.setText("Scanning hardware…")
+        worker.signals.finished.connect(self._scan_finished)
+        self._scan_pool.start(worker)
+
+    def _scan_finished(self, snapshot: HardwareSnapshot | None, error: str) -> None:
+        self._scan_worker = None
+        self.refresh_button.setEnabled(True)
+        if snapshot is None:
+            self.scan_status.setText(f"Hardware scan failed; previous results were kept. {error}")
+            return
+        self._apply_snapshot(snapshot, self._pending_gpu_selection)
+
+    def _apply_snapshot(self, snapshot: HardwareSnapshot, previous: set[str]) -> None:
         self.snapshot = snapshot
         self.scan_status.setText(f"Scan complete · {len(snapshot.gpus)} NVIDIA GPU(s) · sources: NVIDIA driver telemetry, Linux proc/sysfs, lsblk. Best-effort detection; unavailable fields are left blank. {snapshot.note}".strip())
         self.gpu_checks.clear()

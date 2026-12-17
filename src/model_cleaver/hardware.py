@@ -52,6 +52,15 @@ def _optional_float(value: str) -> float | None:
         return None
 
 
+def _optional_int(value: str) -> int | None:
+    """Parse integer telemetry without turning unavailable data into zero."""
+    try:
+        parsed = int(value.strip())
+    except (ValueError, AttributeError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
 def _cpu_package_power_w(sample_seconds: float = 0.12) -> float | None:
     """Estimate CPU package watts from an exposed Linux powercap energy counter."""
     for zone in Path("/sys/class/powercap").glob("*/"):
@@ -111,8 +120,8 @@ class GPU:
     index: str
     name: str
     uuid: str
-    total_mib: int
-    free_mib: int
+    total_mib: int | None
+    free_mib: int | None
     driver: str
     pci_bus_id: str
     compute_capability: str
@@ -364,6 +373,10 @@ def scan_hardware() -> HardwareSnapshot:
                 pcie_gen, pcie_width, power_draw, power_limit = optional[:4] if telemetry_level >= 1 else ("", "", "", "")
                 temperature, fan = optional[4:6] if telemetry_level >= 2 else ("", "")
                 utilization = optional[-1] if telemetry_level >= 1 else ""
+                total_mib = _optional_int(total)
+                free_mib = _optional_int(free)
+                if total_mib is None or free_mib is None:
+                    note = " ".join(filter(None, (note, f"GPU {index} memory telemetry unavailable or invalid.")))
                 arch = _architecture(compute)
                 tensor_cores = "None" if compute.startswith(("5.", "6.")) else (
                     "Present · count not reported" if arch != "Unknown" else "Unknown"
@@ -375,7 +388,7 @@ def scan_hardware() -> HardwareSnapshot:
                     pass
                 gpus.append(
                     GPU(
-                        index, name, uuid, int(total), int(free), driver, pci, compute,
+                        index, name, uuid, total_mib, free_mib, driver, pci, compute,
                         arch, tensor_cores, link, _optional_float(power_draw), _optional_float(power_limit),
                         _optional_float(temperature), _optional_float(fan), _optional_float(utilization),
                     )
