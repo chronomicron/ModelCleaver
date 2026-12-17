@@ -6,15 +6,15 @@
 
 Model Fit should help a user find a verified model/runtime configuration that meets explicit memory, speed, and task-quality limits on the selected machine. It must account for each physical device separately and keep artifact bytes, GPU weight placement, process VRAM, KV/compute buffers, host-mapped memory, CPU execution, and system RAM distinct.
 
-The future operation path should consist of small, terminal-capable tools with versioned JSON config and result files. Each tool owns its focused operation and evidence; the GUI prepares configs, launches tools asynchronously, and displays their reports. No GUI widget should become the source of measurement or transformation truth. Names below such as `mc-placement` and `mc-weights` are proposed interfaces, not installed commands.
+The operation path consists of small, terminal-capable tools with versioned JSON config and result files. Each tool owns its focused operation and evidence; a future GUI may prepare configs, launch tools asynchronously, and display their reports. No GUI widget should become the source of measurement or transformation truth. `mc-placement` is implemented as an offline plan-only first slice; other names below such as `mc-context` and `mc-weights` are proposed interfaces, not installed commands.
 
 ## Shared workflow
 
-1. **Register the source.** Record exact model family/variant labels, source/revision when known, component paths and sizes, format, digest and verification source. Do not silently promote a label to verified identity. Preserve original files.
-2. **Establish a baseline.** Use current `mc-fit`, `mc-speed`, and `mc-quality` reports at pinned settings. Link exact run IDs, schemas, hashes, workload/scorer versions, runtime/build, hardware, and unavailable fields.
-3. **Plan one change.** Separate runtime-only placement/settings from active-memory settings and artifact-changing work. Show requirements, compatibility evidence, predicted resource changes and unknowns before an explicit action.
-4. **Create or apply the candidate.** Runtime-only changes retain the artifact identity. Weight or structural changes produce a distinct candidate with parent/source links, exact tool/build/settings and output component hashes. Never overwrite the source.
-5. **Measure and compare.** Collect fit, speed and quality evidence independently. A load success is not a fit/speed/quality result. Compare only reports whose model identity, runtime scope, workload and settings are sufficiently bound; show unlinked evidence as such.
+1. **Prepare offline references.** Bind a model/artifact reference, a saved hardware snapshot, and a capability fixture for one pinned runtime build. Preserve original files; this step must not read model weights or probe a live machine.
+2. **Create a plan.** The first `mc-placement --plan-only` operation proposes an ordered contiguous layer split and per-device reserve. It reports requested settings separately from observations, makes no fit prediction, and is never eligible for apply. A matched baseline is not required to generate the plan.
+3. **Establish a comparable baseline before recommendation or apply.** Use current `mc-fit`, `mc-speed`, and `mc-quality` reports at pinned settings. Link exact run IDs, schemas, hashes, workload/scorer versions, runtime/build, hardware, and unavailable fields. A baseline is required before claiming an improvement or enabling later apply behavior.
+4. **Apply one explicitly authorized runtime-only change.** Add apply only in a later milestone, through a defined runtime owner, with lifecycle/cancellation protections. It retains artifact identity and must be measured independently.
+5. **Create artifact candidates and compare.** Weight or structural changes produce a distinct candidate with parent/source links, exact tool/build/settings and output component hashes. Never overwrite the source. Collect fit, speed and quality independently; compare only reports whose identity, runtime scope, workload and settings are sufficiently bound, and show unlinked evidence as such.
 
 ## Proposed standalone-tool contract
 
@@ -37,9 +37,11 @@ The exact schema is to be designed per tool before implementation. Keep config/r
 
 ## Four workstreams and delivery order
 
+The first implementation slice is the offline placement planner below. The listed order does not require a live service, a GPU, or benchmark runs to emit a plan.
+
 | Workstream | Purpose | Proposed first CLI/app | Dependencies | Relative priority |
 | --- | --- | --- | --- | --- |
-| [Runtime placement and settings](RUNTIME_PLACEMENT_ROADMAP.md) | Find and verify a usable runtime configuration without altering weights. | `mc-placement` (proposed) | `mc-models`, hardware snapshot, runtime adapters, `mc-fit` | First: establishes trustworthy deployment baselines. |
+| [Runtime placement and settings](RUNTIME_PLACEMENT_ROADMAP.md) | Plan an ordered, UUID-bound runtime placement without altering weights. | `mc-placement` (implemented plan-only slice) | Artifact reference, saved hardware snapshot, pinned capability fixture | First: deterministic planning can be reviewed offline; apply remains later work. |
 | [KV cache and working memory](KV_CACHE_ROADMAP.md) | Fit active context and temporary memory while keeping artifact bytes fixed. | `mc-context` (proposed) | runtime adapter plus fit/speed/quality reports | Second: depends on stable runtime observation and exact context evidence. |
 | [Weight representation](WEIGHT_REPRESENTATION_ROADMAP.md) | Produce independently identified quantized/encoded weight candidates. | `mc-weights` (proposed) | source registration, pinned converters, calibration inputs, lineage | Third: transformations need strong source/output protections. |
 | [Structural or capability changes](STRUCTURAL_CHANGES_ROADMAP.md) | Prune, reshape, train, or otherwise change model structure/capabilities. | `mc-structure` (proposed) | artifact/weight pipeline, architecture-aware exporters, task suites | Last: highest compatibility and quality risk. |

@@ -1,0 +1,16 @@
+{
+  "capability_schema": {
+    "name": "model_cleaver.runtime_capability_fixture",
+    "version": 1
+  },
+  "runtime": {
+    "name": "llama.cpp",
+    "build": "llama.cpp-b13146-example-pinned"
+  },
+  "features": {
+    "layer_split": {
+      "supported": true,
+      "evidence": "synthetic example only; replace with evidence from the exact local build"
+    }
+  }
+}

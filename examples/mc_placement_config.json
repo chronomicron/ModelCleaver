@@ -1,0 +1,54 @@
+{
+  "config_schema": {
+    "name": "model_cleaver.placement_config",
+    "version": 1
+  },
+  "artifact": {
+    "artifact_ref": "example-qwen-family-q4-variant",
+    "family": "Example family",
+    "variant": "Example Q4 variant",
+    "components": [
+      {
+        "role": "weights-shard-1",
+        "path": "/models/example/model-00001-of-00002.gguf",
+        "sha256": null
+      },
+      {
+        "role": "weights-shard-2",
+        "path": "/models/example/model-00002-of-00002.gguf",
+        "sha256": null
+      }
+    ],
+    "total_layers": 64,
+    "total_layers_source": "example metadata reference; verify against the exact model"
+  },
+  "hardware_snapshot": {
+    "path": "placement/hardware_snapshot.json"
+  },
+  "capability_fixture": {
+    "path": "placement/llama_cpp_capabilities.json"
+  },
+  "runtime": {
+    "name": "llama.cpp",
+    "build": "llama.cpp-b13146-example-pinned"
+  },
+  "placement": {
+    "method": "layer_split",
+    "devices": [
+      {
+        "gpu_uuid": "GPU-1070ti-example",
+        "share_percent": 60,
+        "reserve_bytes": 1073741824
+      },
+      {
+        "gpu_uuid": "GPU-1070-example",
+        "share_percent": 40,
+        "reserve_bytes": 1073741824
+      }
+    ]
+  },
+  "requested_options": {
+    "split_mode": "layer"
+  },
+  "output": "placement-result.json"
+}

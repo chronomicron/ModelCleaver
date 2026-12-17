@@ -1,6 +1,6 @@
 # Runtime Placement and Settings Roadmap
 
-**Status:** proposed. `mc-placement` is a working name for a future standalone observer/planner; it is not an implemented command.
+**Status:** the offline plan-only `mc-placement` first slice is implemented. Runtime probing, observation, and apply are future work.
 
 ## Goal
 
@@ -8,16 +8,28 @@ Find a supported runtime configuration for an exact model artifact and measured 
 
 ## Initial CLI and JSON contract
 
-Proposed invocation: `mc-placement --config placement.json [--output placement-result.json] [--plan-only]`. Config schema: `model_cleaver.placement_config` v1; result schema: `model_cleaver.placement_result` v1. The initial config names one artifact by path and available digest, a runtime/backend and exact build constraint, selected GPU UUIDs/order, a placement method, requested options, and output location. Start with `plan-only`; an execution mode must be explicit and identify which already-supported service/control interface it uses. Results include requested settings, resolved argv/config, runtime identity, detected devices, observed placement evidence, linked `mc-fit`/`mc-speed` run IDs, status, and unknowns. Do not emit a fabricated fit score.
+The first-slice invocation is `mc-placement --config placement.json --plan-only --output placement-result.json`; `--plan-only` is required. Config schema: `model_cleaver.placement_config` v1; result schema: `model_cleaver.placement_result` v1. The config references one artifact bundle (component paths, optional digests, and a caller-supplied layer count/source), a saved `model_cleaver.hardware_snapshot` v1, and a `model_cleaver.runtime_capability_fixture` v1 for an exact pinned llama.cpp build. It requests `layer_split` across an ordered list of physical GPU UUIDs, a positive share percentage per device summing to 100, and a reserve in bytes for each device. Relative config references resolve from the config directory; `--output` resolves from the caller's current directory.
+
+The result records the fresh attempt `run_id` separately from a deterministic `plan_id` over normalized plan inputs. It binds shares and calculated contiguous layer ranges to UUIDs, preserves snapshot provenance and age, records capability evidence/unknowns, and sets `status: planned` and `eligible_for_apply: false`. Observed placement, peak VRAM, throughput, and quality are `null`/unavailable. The plan does not estimate that the model fits. Unknown capability stays unknown; an explicit unsupported feature rejects the request. Invalid schema, duplicate/missing UUIDs, a share count/sum mismatch, and output aliases fail before output writing. Results are bounded-input, atomic JSON reports.
+
+The CLI only reads the config, saved snapshot, and capability fixture. Artifact paths are protected input references and are not opened, hashed, converted, or modified. This first slice does not probe hardware, invoke llama.cpp, contact services, load a model, benchmark, or integrate with the GUI. Runtime apply must be a separate, explicitly scoped later milestone.
+
+### First-slice acceptance boundary
+
+- A config with one selected device is valid; no placeholder second GPU is required. Every selected UUID appears once in the snapshot and once in the ordered request, with a share and reserve. Missing/duplicate UUIDs, missing per-device values, non-positive shares, or shares not summing to 100 reject before a report is written.
+- Shares bind to the explicit UUID order. Reversing the synthetic GTX 1070 Ti/GTX 1070 entries must reverse which physical device receives each share/range and change `plan_id`. Repeating the normalized request produces the same `plan_id` but a fresh `run_id`.
+- A fixture that explicitly marks layer split unsupported rejects the request. Missing/uncited capability evidence yields an unknown compatibility state and remains ineligible for apply. A capability fixture is evidence input, not proof that a particular artifact will load.
+- Reports keep requested shares/reserves separate from resolved layer ranges. Observed placement, memory peak, throughput, and quality remain unavailable; no fit conclusion is made from snapshot free memory.
+- Config, snapshot, capability fixture, and artifact references are protected against output-path aliasing. Report writes are atomic. No input artifact or fixture is modified.
 
 ## Proposed module boundaries
 
-1. **Config and identity reader** — validates versioned input, bounded paths, exact artifact selection and device UUIDs; separates user labels from verified paths/digests.
-2. **Capability registry** — records runtime/build-specific option availability and constraints without claiming model compatibility from a version string alone.
-3. **Planner** — generates a reviewable runtime-only candidate, ordered devices, requested split/context-adjacent options, reserve and risk notes. It does not change model files.
-4. **Backend adapters** — initial Linux adapter for pinned llama.cpp server/CLI; later adapters only where the runtime exposes comparable controls/evidence. Probe actual `--help`/build/API details and startup logs through structured adapters, not GUI string heuristics.
-5. **Executor** — later milestone, explicit user-selected execution only; uses Services/runtime interfaces and never silently terminates an externally launched process.
-6. **Observer and report writer** — consume structured `mc-models` snapshots and evaluator JSON, preserve per-PID/per-device source/confidence, write atomically and checkpoint long operations.
+1. **Config and reference reader (`placement.py`)** — parses bounded versioned JSON, resolves config-relative references, and rejects output aliases against the config, fixtures, and artifact components.
+2. **Pure planner (`placement_planner.py`)** — validates ordered UUID selections and shares, maps them to contiguous layer ranges, creates a deterministic `plan_id`, and keeps capability uncertainty explicit. It reads no model weights and does not assess fit.
+3. **Atomic report writer/CLI** — produces the versioned plan report with a fresh attempt ID and a concise terminal summary. The report always remains ineligible for apply.
+4. **Capability registry** — a later read-only operation may collect runtime/build-specific option evidence. The current planner only consumes an explicitly supplied fixture and performs no probe.
+5. **Backend adapters and executor** — later milestones only. Any execution must be explicitly user-triggered, use a defined runtime owner, and never silently terminate an externally launched process.
+6. **Observer** — later consumes structured `mc-models` and evaluator JSON, preserving per-PID/per-device source and confidence.
 
 ## Catalog coverage and primary assignment
 
@@ -44,9 +56,9 @@ Start with the existing structured hardware/runtime snapshot APIs and `mc-fit`. 
 
 | Stage | Segment/module | Deliverable and acceptance gate |
 | --- | --- | --- |
-| 0 | Contract and fixtures | Freeze config/result v1 fields; synthetic fixtures cover missing devices, mixed GPU order, unknown options, and requested-versus-observed settings. |
-| 1 | Read-only capability inventory | Report installed runtime/build and exposed options with evidence source; no runtime launch and no model reads beyond metadata already allowed. |
-| 2 | Plan-only llama.cpp adapter | Produce a human-reviewable layer-split/device-order plan. Invalid device UUIDs or unsupported options reject before execution. |
+| 0 | Contract and synthetic input examples | Define bounded versioned config, saved hardware snapshot, and exact-build capability fixture formats; no probe or service needed. |
+| 1 | Offline plan-only CLI (implemented) | Accept one artifact reference and ordered UUID/share/reserve list; emit a reviewable deterministic plan. One-device plans work; unsupported declared features reject; missing capability evidence remains unknown. No runtime or model interaction. |
+| 2 | Capability inventory | Future: report installed runtime/build and exposed options with evidence source. Keep inventory separate from planning and do not infer model compatibility from a version string. |
 | 3 | Runtime observation | Link `mc-fit` structured snapshots and exact `mc-speed` run IDs; show actual placement and separate every memory category. |
 | 4 | Explicit runtime-only apply | Add only after confirmation semantics, owned/external service handling, cancellation and durable partial records are tested. Artifact digest must remain unchanged. |
 | 5 | Tuning campaign interface | Expose bounded one-variable sweeps as a sequence of standalone configs/results; no unattended campaign before acceptance floors and stop/recovery behavior exist. |

@@ -10,6 +10,7 @@ The commands in this package are terminal-first operations. Each command has one
 | Capture a Load & Fit snapshot | `mc-fit` | [`benchmarks/load_fit_evaluator.py`](benchmarks/load_fit_evaluator.py) |
 | Measure or import speed results | `mc-speed` | [`benchmarks/speed_evaluator.py`](benchmarks/speed_evaluator.py) |
 | Score captured answers | `mc-quality` | [`benchmarks/quality_evaluator.py`](benchmarks/quality_evaluator.py) |
+| Build an offline llama.cpp layer-placement plan | `mc-placement` | [`fit/placement.py`](fit/placement.py) |
 | Explore an experimental task suite | — | [`benchmarks/cleaverbench.py`](benchmarks/cleaverbench.py) |
 
 The command names are registered in the root [`pyproject.toml`](../../../pyproject.toml). Existing `python -m model_cleaver.<legacy-module>` invocations remain as compatibility entry points while new code should import or invoke the organized modules shown above.
@@ -18,7 +19,7 @@ The command names are registered in the root [`pyproject.toml`](../../../pyproje
 
 - `inventory/` contains read-only commands that snapshot local runtime or environment state. Hardware and software discovery libraries remain in the main package until they have standalone CLI contracts.
 - `benchmarks/` contains fit, speed, quality, and experimental benchmark commands.
-- `fit/` is the home for future model-fit operations such as `mc-placement`; see its [roadmap note](fit/README.md).
+- `fit/` contains offline model-fit planners and future explicit operations; `mc-placement` is currently plan-only and reads saved hardware/capability JSON. See its [roadmap note](fit/README.md).
 - `shared/` contains support used by multiple command groups, such as safe report destination validation. It does not own a user-facing command.
 
 ## Command conventions

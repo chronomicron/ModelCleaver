@@ -1,0 +1,24 @@
+{
+  "snapshot_schema": {
+    "name": "model_cleaver.hardware_snapshot",
+    "version": 1
+  },
+  "generated_utc": "2026-12-15T12:00:00Z",
+  "provenance": {
+    "source": "synthetic example fixture; replace with a saved local snapshot"
+  },
+  "devices": [
+    {
+      "uuid": "GPU-1070ti-example",
+      "name": "NVIDIA GeForce GTX 1070 Ti (example)",
+      "total_memory_bytes": 8589934592,
+      "free_memory_bytes": 7516192768
+    },
+    {
+      "uuid": "GPU-1070-example",
+      "name": "NVIDIA GeForce GTX 1070 (example)",
+      "total_memory_bytes": 8589934592,
+      "free_memory_bytes": 7516192768
+    }
+  ]
+}
